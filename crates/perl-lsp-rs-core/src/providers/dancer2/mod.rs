@@ -63,6 +63,7 @@ pub use perl_semantic_analyzer::declaration::current_package_at;
 pub use signature::{RouteSignatureForm, route_keyword_signature_forms};
 pub use symbols::{
     DANCER2_HOOK_LABEL, DANCER2_ROUTE_LABEL, Dancer2DocumentSymbol, dancer2_document_symbols,
-    dancer2_request_kind, dancer2_source_route_document_symbols, dancer2_workspace_entities,
+    dancer2_request_kind, dancer2_source_route_document_symbols,
+    dancer2_source_route_workspace_entities, dancer2_workspace_entities,
 };
 pub use targets::{Dancer2DefinitionTarget, definition_target_at};
