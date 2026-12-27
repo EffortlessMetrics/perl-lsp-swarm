@@ -877,6 +877,13 @@ server. `--json` is an output modifier for `--doctor` and the composed
 | `--perltidy-compat-report <profile>` | Report native formatter compatibility for a `.perltidyrc` profile and exit. Mutually exclusive with `--perlcritic-compat-report`. |
 | `--perlcritic-compat-report <profile>` | Report native critic compatibility for a `.perlcriticrc` profile and exit. Mutually exclusive with `--perltidy-compat-report`. |
 
+Ordinary `--doctor` reports external Critic as retired: native Critic requires no
+external executable, and this command neither looks up nor executes `perlcritic`.
+The JSON `perlcritic` row is retained with `source: "retired"` and `binary`,
+`version`, and `error` set to `null`. `retired` describes the product boundary;
+it does not report a missing executable on `PATH`. Perl and `perltidy` probes
+continue normally.
+
 ### Tool mode (no editor required)
 
 | Flag | Description |
