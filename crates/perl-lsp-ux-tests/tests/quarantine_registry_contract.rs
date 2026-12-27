@@ -1,14 +1,15 @@
 //! Regression guard for the editor UX quarantine registry.
 //!
-//! Two surfaces are enforced here:
+//! This contract enforces four requirements.
 //!
 //! 1. Scenario 14 rows carry terminal (or honestly unproven) dispositions with
 //!    executable replacement mappings.
 //! 2. Every `verified` disposition is bound to an exact `verified_sha` plus the
 //!    replacement-source git blob at that commit, and a drift negative control
-//!    re-verifies that binding: it fails when the recorded sha is fabricated or
-//!    pruned in a full-history clone, when the sha does not carry the recorded
-//!    blob, or when the quarantined artifact has drifted since verification.
+//!    re-verifies that binding. Full clones must prove the commit is reachable
+//!    from origin/main, even when local PR objects are available. Every clone
+//!    checks the current artifact for drift and checks the recorded commit's
+//!    blob whenever available.
 //! 3. Every `verified` disposition names a well-formed `verification_pr`
 //!    (format gate: integer >= 1 — null, zero, or string identities fail), and
 //!    all verified Scenario 14 rows bind the same quarantined artifact blob, so
@@ -27,6 +28,7 @@
 //!    registry carries zero active rows, and must not be read as expiry
 //!    enforcement.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,7 +49,8 @@ fn repo_root() -> PathBuf {
 }
 
 fn git(root: &Path, args: &[&str]) -> io::Result<Result<String, String>> {
-    let output = Command::new("git").args(args).current_dir(root).output()?;
+    let output =
+        Command::new("git").arg("--no-replace-objects").args(args).current_dir(root).output()?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
     if output.status.success() { Ok(Ok(stdout)) } else { Ok(Err(stderr)) }
@@ -339,23 +342,26 @@ fn scenario_14_quarantine_rows_have_terminal_executable_dispositions() -> TestRe
 
 #[test]
 fn verified_bindings_reverify_without_drift() -> TestResult {
-    // Drift negative control (live half): re-verify every sampled verified_sha
-    // against the quarantined artifact. Any fabricated sha, sha↔blob mismatch,
-    // or post-verification artifact drift fails this test.
-    let root = repo_root();
+    reverify_bindings(&repo_root(), "refs/remotes/origin/main")
+}
+
+fn is_shallow(root: &Path) -> Result<bool, Box<dyn std::error::Error>> {
+    let shallow = git(root, &["rev-parse", "--is-shallow-repository"])?
+        .map_err(|err| format!("could not determine repository depth: {err}"))?;
+    Ok(shallow.parse()?)
+}
+
+fn reverify_bindings(root: &Path, main_ref: &str) -> TestResult {
     let ledger_raw = fs::read_to_string(root.join(".ci/ux-flakes.json"))?;
     let ledger: Value = serde_json::from_str(&ledger_raw)?;
 
-    let current_blob = match git(&root, &["hash-object", SCENARIO_SOURCE])? {
+    let current_blob = match git(root, &["hash-object", SCENARIO_SOURCE])? {
         Ok(blob) => blob,
         Err(err) => return Err(format!("git hash-object failed: {err}").into()),
     };
 
-    let common_dir = git(&root, &["rev-parse", "--git-common-dir"])?
-        .map_err(|err| format!("git rev-parse --git-common-dir failed: {err}"))?;
-    // git runs with cwd = root, so a relative common dir resolves against root;
-    // Path::join also accepts absolute common dirs.
-    let history_available = !root.join(&common_dir).join("shallow").exists();
+    let history_available = !is_shallow(root)?;
+    let mut checked_commits = BTreeSet::new();
 
     let mut sampled = 0usize;
     for entry in ledger["entries"]
@@ -374,8 +380,8 @@ fn verified_bindings_reverify_without_drift() -> TestResult {
             .as_str()
             .ok_or_else(|| invalid_data("verified row missing verified_artifact_blob"))?;
 
-        let blob_at_sha =
-            git(&root, &["rev-parse", &format!("{verified_sha}:{SCENARIO_SOURCE}")])?.ok();
+        let object = format!("{verified_sha}:{SCENARIO_SOURCE}");
+        let blob_at_sha = git(root, &["rev-parse", "--verify", "--end-of-options", &object])?.ok();
 
         check_verified_binding(
             test,
@@ -386,10 +392,52 @@ fn verified_bindings_reverify_without_drift() -> TestResult {
             history_available,
         )
         .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
+        // A squash can leave the author's object database richer than a fresh
+        // clone. Check ancestry once per commit, but check every row's blob.
+        if history_available && checked_commits.insert(verified_sha) {
+            let base = git(root, &["merge-base", verified_sha, main_ref])?.map_err(|err| {
+                format!(
+                    "{test}: cannot verify {verified_sha} against {main_ref}. Fetch main and retry. {err}"
+                )
+            })?;
+            if base != verified_sha {
+                return Err(format!(
+                    "{test}: verified_sha {verified_sha} is not reachable from {main_ref} — \
+                     record a tested commit on main"
+                )
+                .into());
+            }
+        }
         sampled += 1;
     }
 
     assert!(sampled >= 11, "drift control must actually sample the verified rows, got {sampled}");
+    Ok(())
+}
+
+#[test]
+fn verification_requires_main_ancestry_in_full_history() -> TestResult {
+    let root = repo_root();
+    // Model main just before the evidence commit. The commit and its exact
+    // source blob still resolve locally, as they do in a PR author's checkout.
+    let ledger: Value =
+        serde_json::from_str(&fs::read_to_string(root.join(".ci/ux-flakes.json"))?)?;
+    let sha = ledger["entries"]
+        .as_array()
+        .and_then(|rows| {
+            rows.iter().find(|row| row["evidence"]["verification_state"] == "verified")
+        })
+        .and_then(|row| row["evidence"]["verified_sha"].as_str())
+        .filter(|sha| is_40_hex(sha))
+        .ok_or_else(|| invalid_data("expected a verified commit"))?;
+    let result = reverify_bindings(&root, &format!("{sha}^"));
+    if is_shallow(&root)? {
+        // The parent may be absent, but the live blob checks must still pass.
+        return result;
+    }
+    let err =
+        result.err().ok_or_else(|| invalid_data("a PR-only verification commit must fail"))?;
+    assert!(err.to_string().contains("not reachable from"), "{err}");
     Ok(())
 }
 
