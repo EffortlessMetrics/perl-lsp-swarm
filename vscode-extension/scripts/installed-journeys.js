@@ -19,6 +19,16 @@ const INSTALLED_JOURNEYS = {
   'result-states': { suite: 'resultStatesJourney' },
   'native-critic': { suite: 'nativeCriticJourney' },
   'doctor-optional-tools': { suite: 'doctorOptionalToolsJourney' },
+  'startup-readiness': { suite: 'startupReadinessJourney' },
+  'diagnostics-truth': { suite: 'diagnosticsTruthJourney' },
+  'completion-after-edit': { suite: 'completionAfterEditJourney' },
+  'definition-after-edit': { suite: 'definitionAfterEditJourney' },
+  'rename-across-files': { suite: 'renameAcrossFilesJourney' },
+  'test-outcomes': { suite: 'testOutcomesJourney' },
+  commands: { suite: 'commandsJourney' },
+  'managed-server': { suite: 'managedServerJourney' },
+  'server-repair': { suite: 'serverRepairJourney' },
+  'shutdown-cleanup': { suite: 'shutdownCleanupJourney' },
 };
 
 const SHA256 = /^[0-9a-f]{64}$/i;

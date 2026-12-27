@@ -124,7 +124,7 @@ jobs:
           # from first-hour smoke while reusing the same staged VSIX/server.
           PERL_LSP_TEST_EXPLORER_JOURNEY: '1'
           # Installed capability journeys (#17126), each in its own VS Code host.
-          PERL_LSP_INSTALLED_JOURNEYS: result-states,native-critic,doctor-optional-tools
+          PERL_LSP_INSTALLED_JOURNEYS: result-states,native-critic,doctor-optional-tools,startup-readiness,diagnostics-truth,completion-after-edit,definition-after-edit,rename-across-files,test-outcomes,commands,managed-server,server-repair,shutdown-cleanup
         run: xvfb-run -a npm run test:published:local
 
       - name: Run installed first-hour byte leaf under Xvfb
