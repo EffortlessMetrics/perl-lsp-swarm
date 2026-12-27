@@ -27,20 +27,20 @@ fn exact_subject_manifest_is_one_complete_authority() {
     assert_eq!(subject.schema_version(), "parser-comparison-subject.v1");
     assert_eq!(subject.subject_role(), "current_upstream_tree_sitter");
     assert_eq!(subject.package_name(), "ts-parser-perl");
-    assert_eq!(subject.package_version(), "2.0.0");
-    assert_eq!(subject.package_requirement(), "=2.0.0");
+    assert_eq!(subject.package_version(), "2.0.3");
+    assert_eq!(subject.package_requirement(), "=2.0.3");
     assert_eq!(
         subject.package_checksum(),
-        "db3cd8574afc19af4d3db44fe0cf94a5e8fc3f4056c0326baf5ba01a29666129"
+        "668b3649f53eeb75113d9a758eaf7c0b92c949a3753ca16a68033933bd228792"
     );
-    assert_eq!(subject.upstream_tag(), "v2.0.0");
-    assert_eq!(subject.upstream_commit(), "50904961d6a87c5191e611276aa2ecb9d66ca4ff");
+    assert_eq!(subject.upstream_tag(), "v2.0.3");
+    assert_eq!(subject.upstream_commit(), "d0a9590e3150543032a3b1703fd082b3f4656e45");
     assert_eq!(subject.tree_sitter_runtime_version(), "0.26.13");
     assert_eq!(subject.tree_sitter_language_version(), "0.1.9");
     assert_eq!(subject.upstream_rust_version(), "1.90");
     assert_eq!(
         subject.semantic_digest(),
-        "sha256:04d53ad66db65863fd28f4f72d1dcb699a10cd43839c235e236f2b3d1b03d71e"
+        "sha256:bc98b37a87d3e3eff424a20d584f3aa702485fa6b3dcb407a0bb0152ea370ecb"
     );
     assert_eq!(
         subject.semantic_identity(),
@@ -71,12 +71,12 @@ fn semantic_digest_is_derived_from_canonical_semantic_json() {
 
 #[test]
 fn floating_or_compatible_requirements_are_rejected() {
-    assert!(validate_exact_package_requirement("=2.0.0").is_ok());
+    assert!(validate_exact_package_requirement("=2.0.3").is_ok());
 
-    for requirement in ["2.0.0", "^2.0.0", "~2.0.0", ">=2.0.0", "*"] {
+    for requirement in ["2.0.3", "^2.0.3", "~2.0.3", ">=2.0.3", "*"] {
         let error = validate_exact_package_requirement(requirement)
             .expect_err("non-exact requirement must fail");
-        assert_eq!(error.expected(), "=2.0.0");
+        assert_eq!(error.expected(), "=2.0.3");
         assert_eq!(error.actual(), requirement);
     }
 }
@@ -179,7 +179,7 @@ fn manifest_and_lock_bind_the_exact_crates_io_subject() -> Result<(), Box<dyn Er
         "ts-parser-perl = {{ version = \"{}\", optional = true }}",
         CURRENT_UPSTREAM_SUBJECT.package_requirement()
     )));
-    assert!(!manifest.contains("ts-parser-perl = \"2.0.0\""));
+    assert!(!manifest.contains("ts-parser-perl = \"2.0.3\""));
 
     let lock = fs::read_to_string(workspace_root().join("Cargo.lock"))?;
 

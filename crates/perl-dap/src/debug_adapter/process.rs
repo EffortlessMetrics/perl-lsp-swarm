@@ -222,6 +222,26 @@ fn perl5db_prompt_len(text: &str) -> Option<usize> {
     Some(index + closes)
 }
 
+/// perl5db's location at the end of a record that begins with program output.
+///
+/// The program shares STDERR with the debugger, so text it wrote without a
+/// newline comes first on the line, as in `.main::(/tmp/a.pl:5):`. Accept only
+/// a package-qualified name with a complete `(FILE:LINE):`. The last one on the
+/// record is the debugger's, because it prints nothing but the source text
+/// after it. A name that directly follows a letter cannot be separated from it.
+fn location_after_partial_output(text: &str) -> Option<&str> {
+    let re = context_re()?;
+    text.rmatch_indices("::").find_map(|(separator, _)| {
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+        let name = text[..separator].trim_end_matches(is_name).len();
+        let location = text[name..].trim_start_matches(|c: char| c.is_ascii_digit() || c == ':');
+        let caps = re.captures(location)?;
+        caps.name("file")?;
+        let line_end = caps.name("line")?.end();
+        location[line_end..].starts_with("):").then_some(location)
+    })
+}
+
 /// Strip only complete leading debugger prompts. Stored-breakpoint replay and
 /// silent breakpoint commands can put different numbers of prompts on one
 /// record. Never search past ordinary text for another prompt or marker.
@@ -2229,6 +2249,22 @@ impl DebugAdapter {
                             continue;
                         }
 
+                        // An accepted Pause has to be reported even when the program
+                        // has just written an unfinished line (#19878). Only then: at
+                        // any other time such a line stays ordinary output.
+                        let pause_expected = record_body.contains("::")
+                            && session.lock().is_ok_and(|guard| {
+                                guard.as_ref().is_some_and(|s| {
+                                    s.state == DebugState::Running
+                                        && s.last_resume_mode == ResumeMode::Pause
+                                })
+                            });
+                        let record_body = if pause_expected {
+                            location_after_partial_output(record_body).unwrap_or(record_body)
+                        } else {
+                            record_body
+                        };
+
                         // Enhanced context information parsing with multiple patterns
                         let mut context_updated = false;
                         let mut native_context_updated = false;
@@ -2476,7 +2512,11 @@ impl DebugAdapter {
                                         s.stack_frame_arguments.clear();
                                     }
 
-                                    if was_running
+                                    // A breakpoint query marks the session stopped while
+                                    // it waits, and usually meets the startup location.
+                                    // Count the stop then too: Pause is refused until it
+                                    // has been seen (#19878).
+                                    if (was_running || native_context_has_source)
                                         && s.initial_stop_pending
                                         && matches!(s.last_resume_mode, ResumeMode::Unknown)
                                     {
@@ -5706,6 +5746,37 @@ fi
             }
             Ok(_) => Err("invalid UTF-8 was accepted".into()),
             Err(error) => Err(format!("invalid UTF-8 returned wrong error: {error}")),
+        }
+    }
+
+    #[test]
+    fn location_after_partial_output_needs_a_complete_location() {
+        use super::location_after_partial_output;
+
+        for (partial, location) in [
+            (".", "main::(/tmp/a.pl:5):\t$n++;"),
+            ("....", "main::(/tmp/a.pl:5):"),
+            ("50", "main::(/tmp/a.pl:5):"),
+            ("\u{e9} DB<3> .", "main::(C:\\a b (1)\\a.pl:5):\tFoo::bar($n);"),
+            ("Foo::bar(1) ", "main::(/tmp/a.pl:5):"),
+            ("- ", "Foo::Bar::run(lib/Foo.pm:12):\treturn 1;"),
+            (".", "main::CODE(0x55db9ddf9ac0)(/tmp/a.pl:5):"),
+            (".", "main::__ANON__[/tmp/a.pl:4](/tmp/a.pl:5):"),
+            (".", "main::((eval 5)[/tmp/a.pl:3]:1):\t1"),
+        ] {
+            let record = format!("{partial}{location}");
+            assert_eq!(location_after_partial_output(&record), Some(location), "{record}");
+        }
+        for record in [
+            ".",
+            ". at /tmp/a.pl line 5.",
+            ".(/tmp/a.pl:5):",
+            ".main::(/tmp/a.pl:5)",
+            ".main::(/tmp/a.pl):",
+            ".main::(/tmp/a.pl:5): said",
+            ".main::__ANON__",
+        ] {
+            assert_eq!(location_after_partial_output(record), None, "{record}");
         }
     }
 

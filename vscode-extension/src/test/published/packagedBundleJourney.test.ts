@@ -4,6 +4,7 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import * as vscode from 'vscode';
 import { runBoundedProcess } from '../../testAdapter';
+import { verifyCandidateVsix } from '../installedArtifactObservation';
 import {
   assertProviderSucceeded,
   assertDailyDriverRenameEdits,
@@ -39,15 +40,6 @@ interface VerifiedChildArtifact {
   limitation: string | null;
   source_receipt_sha256: string;
   artifact_hashes: ArtifactHashes;
-}
-
-interface CandidateArtifactManifest {
-  candidate_id: string;
-  frozen_product_sha: string;
-  artifact_set_id: string;
-  platform: string;
-  vsix_sha256: string;
-  bundled_server_sha256: string;
 }
 
 interface ArtifactHashes {
@@ -299,66 +291,21 @@ function expectedStrictDiagnostic(diagnostic: vscode.Diagnostic): boolean {
 function requireCandidateArtifactManifest(
   observedVsixSha256: string | undefined,
   observedBundledServerSha256: string,
-): CandidateArtifactManifest | undefined {
-  const serialized = process.env.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST?.trim();
-  const candidateId = process.env.PERL_LSP_CANDIDATE_ID?.trim();
-  const frozenProductSha = process.env.PERL_LSP_CURRENT_SOURCE_SHA?.trim();
-  const artifactSetId = process.env.PERL_LSP_ARTIFACT_SET_ID?.trim();
-  const candidateBound = Boolean(serialized || candidateId || frozenProductSha || artifactSetId);
-  if (!candidateBound) {
-    return undefined;
-  }
-  assert.ok(serialized, 'candidate-bound packaged smoke requires an artifact manifest');
-  let manifest: CandidateArtifactManifest;
-  try {
-    manifest = JSON.parse(serialized) as CandidateArtifactManifest;
-  } catch (error: unknown) {
-    throw new Error(
-      `candidate artifact manifest must be valid JSON: ${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-  for (const [field, value] of Object.entries(manifest)) {
-    assert.equal(typeof value, 'string', `candidate artifact manifest ${field} must be a string`);
-    assert.ok(value.trim(), `candidate artifact manifest ${field} is required`);
-  }
+): void {
+  const candidateBound = [
+    process.env.PERL_LSP_CANDIDATE_ARTIFACT_MANIFEST,
+    process.env.PERL_LSP_CANDIDATE_ID,
+    process.env.PERL_LSP_CURRENT_SOURCE_SHA,
+    process.env.PERL_LSP_ARTIFACT_SET_ID,
+  ].some((value) => value?.trim());
+  if (!candidateBound) return;
+
+  const expected = verifyCandidateVsix(process.env, platformLabel(), observedVsixSha256);
   assert.equal(
-    manifest.candidate_id,
-    candidateId,
-    'candidate artifact manifest candidate mismatch',
-  );
-  assert.equal(
-    manifest.frozen_product_sha,
-    frozenProductSha,
-    'candidate artifact manifest frozen SHA mismatch',
-  );
-  assert.equal(
-    manifest.artifact_set_id,
-    artifactSetId,
-    'candidate artifact manifest artifact-set mismatch',
-  );
-  assert.equal(
-    manifest.platform,
-    platformLabel(),
-    'candidate artifact manifest platform mismatch; candidate-bound verification requires the host platform',
-  );
-  assert.match(manifest.vsix_sha256, /^[0-9a-f]{64}$/i, 'manifest VSIX SHA-256 is invalid');
-  assert.match(
-    manifest.bundled_server_sha256,
-    /^[0-9a-f]{64}$/i,
-    'manifest bundled-server SHA-256 is invalid',
-  );
-  assert.ok(observedVsixSha256, 'candidate-bound smoke could not observe a VSIX SHA-256');
-  assert.equal(
-    manifest.vsix_sha256,
-    observedVsixSha256,
-    'observed VSIX identity differs from manifest',
-  );
-  assert.equal(
-    manifest.bundled_server_sha256,
+    expected.bundled_server_sha256,
     observedBundledServerSha256,
     'observed bundled-server identity differs from manifest',
   );
-  return manifest;
 }
 
 function writeVerifiedChildArtifact(receipt: ReceiptValue, sourceReceiptPath: string): void {
@@ -466,8 +413,10 @@ function recordPackagedDapEvidence(
   receipt.dap_startup = {
     extension_path: extensionPath,
     adapter_path: dapPath,
+    vsix_member: process.env.PERL_LSP_DAP_VSIX_MEMBER ?? null,
     session_id: session.id,
     initialize_then_launch: true,
+    correlated_disconnect: true,
     exit,
     debuggee,
     owned_process_cleanup: 'pass',
@@ -1275,8 +1224,21 @@ suite('Packaged VSIX bundled-server journey', function () {
     assert.ok(fs.existsSync(dapPath), `packaged DAP is missing: ${dapPath}`);
     const expectedDapSha256 = sha256(dapPath);
     const builtDapSha256 = process.env.PERL_LSP_DAP_SHA256?.trim();
-    if (process.platform === 'linux') {
-      assert.ok(builtDapSha256, 'Linux packaged DAP proof requires the built adapter SHA-256');
+    const verifiedMember = process.env.PERL_LSP_DAP_VSIX_MEMBER;
+    if (verifiedMember !== undefined) {
+      assert.ok(builtDapSha256, 'verified VSIX member requires the built adapter SHA-256');
+      const installedMember = path.relative(extensionPath, dapPath).split(path.sep).join('/');
+      assert.equal(
+        verifiedMember,
+        `extension/${installedMember}`,
+        'installed DAP differs from verified VSIX member',
+      );
+    }
+    if (
+      process.platform === 'linux' ||
+      process.env.PERL_LSP_SMOKE_SOURCE_LABEL?.startsWith('rolling-installed-')
+    ) {
+      assert.ok(builtDapSha256, 'packaged DAP proof requires the built adapter SHA-256');
     }
     if (builtDapSha256) {
       assert.match(builtDapSha256, /^[0-9a-f]{64}$/i, 'built DAP SHA-256 is invalid');

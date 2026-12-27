@@ -315,3 +315,73 @@ fn pause_right_after_a_resume_is_not_lost() -> TestResult {
     }
     Ok(())
 }
+
+/// The usual reason to pause: a breakpoint is set, but the program loops
+/// somewhere else. The breakpoint query hides perl5db's startup stop from the
+/// client, which must not make Pause wait for that stop forever.
+#[cfg(unix)]
+#[test]
+fn pause_works_while_a_breakpoint_has_not_been_hit() -> TestResult {
+    let source = "\
+my $n = 0;
+my $done = 0;
+while (!$done) {
+    $n++;
+    select undef, undef, undef, 0.01;
+}
+$n = 1;
+";
+    for _ in 0..5 {
+        let Some(mut session) = Session::launch(source, Some(7))? else { return Ok(()) };
+        let deadline = Instant::now() + timeout();
+        while let Err(refused) = session.control("pause") {
+            assert!(refused.to_string().contains("still starting"), "{refused}");
+            assert!(Instant::now() < deadline, "Pause was refused for too long: {refused}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.stop_reason()?, "pause");
+        let stack = session.stack()?;
+        assert!(
+            matches!(stack.as_slice(), [(name, file, 1..=5)] if name == "main" && file == "main.pl"),
+            "{stack:?}"
+        );
+        session.finish()?;
+    }
+    Ok(())
+}
+
+/// The program prints progress dots to STDERR, so perl5db's location follows
+/// them on the same line. The pause must be reported there too, and at the
+/// line the program is on.
+#[cfg(unix)]
+#[test]
+fn pause_is_reported_after_unfinished_stderr_output() -> TestResult {
+    let source = "\
+my $n = 0;
+while (1) {
+    select(undef, undef, undef, 0.01), print STDERR '.';
+    $n++;
+}
+";
+    let Some(mut session) = Session::launch(source, None)? else { return Ok(()) };
+    let deadline = Instant::now() + timeout();
+    while let Err(refused) = session.control("pause") {
+        assert!(refused.to_string().contains("still starting"), "{refused}");
+        assert!(Instant::now() < deadline, "Pause was refused for too long: {refused}");
+    }
+    for _ in 0..4 {
+        assert_eq!(session.stop_reason()?, "pause");
+        let stack = session.stack()?;
+        assert!(
+            matches!(stack.as_slice(), [(name, file, 1..=4)] if name == "main" && file == "main.pl"),
+            "{stack:?}"
+        );
+        session.control("continue")?;
+        // Long enough for a line of dots, and past the one-second window in
+        // which the interrupt would be repeated.
+        std::thread::sleep(Duration::from_millis(1100));
+        session.control("pause")?;
+    }
+    assert_eq!(session.stop_reason()?, "pause");
+    session.finish()
+}
