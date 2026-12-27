@@ -16,6 +16,9 @@ const path = require('path');
 
 /** @type {Record<string, InstalledJourney>} */
 const INSTALLED_JOURNEYS = {
+  'result-states': { suite: 'resultStatesJourney' },
+  'native-critic': { suite: 'nativeCriticJourney' },
+  'doctor-optional-tools': { suite: 'doctorOptionalToolsJourney' },
   'startup-readiness': { suite: 'startupReadinessJourney' },
   'diagnostics-truth': { suite: 'diagnosticsTruthJourney' },
   'completion-after-edit': { suite: 'completionAfterEditJourney' },

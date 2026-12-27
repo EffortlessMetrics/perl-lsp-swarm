@@ -17,13 +17,9 @@ const REVIEWER_SKILLS: &[(&str, &str)] = &[
     ("Codex", ".agents/skills/review-pr/SKILL.md"),
     ("Claude", ".claude/skills/review-pr/SKILL.md"),
 ];
-const REQUIRED_WORKFLOW_PATHS: &[&str] = &[
-    TEMPLATE_PATH,
-    ".agents/skills/**",
-    ".claude/skills/**",
-    "xtask/tests/shift_left_publication_contract.rs",
-];
-const WORKFLOW_EVENTS: &[&str] = &["pull_request", "push"];
+/// The queue cutover (#19776) made this workflow an operator diagnostic. An
+/// automatic trigger must not return without its own path coverage.
+const WORKFLOW_EVENTS: &[&str] = &["workflow_dispatch"];
 const REVIEW_INDEX_HEADINGS: &[&str] = &[
     "## Claim",
     "## Controlling issue",
@@ -82,17 +78,12 @@ fn mapping_value_mut<'a>(
         .ok_or_else(|| format!("missing YAML key {key:?}"))
 }
 
-fn workflow_paths(workflow: &serde_yaml_ng::Value, event: &str) -> Result<Vec<String>, String> {
-    let event_value = mapping_value(mapping_value(workflow, "on")?, event)?;
-    mapping_value(event_value, "paths")?
-        .as_sequence()
-        .ok_or_else(|| format!("workflow on.{event}.paths must be a YAML sequence"))?
-        .iter()
-        .map(|path| {
-            path.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| format!("workflow on.{event}.paths entries must be strings"))
-        })
+fn workflow_events(workflow: &serde_yaml_ng::Value) -> Result<Vec<&str>, String> {
+    mapping_value(workflow, "on")?
+        .as_mapping()
+        .ok_or_else(|| "workflow triggers must be a YAML mapping".to_owned())?
+        .keys()
+        .map(|event| event.as_str().ok_or_else(|| "workflow events must be strings".to_owned()))
         .collect()
 }
 
@@ -110,13 +101,11 @@ fn step_field_equals(step: &serde_yaml_ng::Value, key: &str, expected: &str) -> 
 }
 
 fn validate_workflow(workflow: &serde_yaml_ng::Value) -> Result<(), String> {
-    for &event in WORKFLOW_EVENTS {
-        let paths = workflow_paths(workflow, event)?;
-        for &required in REQUIRED_WORKFLOW_PATHS {
-            if !paths.iter().any(|path| path == required) {
-                return Err(format!("{WORKFLOW_PATH}: on.{event}.paths must watch {required:?}"));
-            }
-        }
+    let events = workflow_events(workflow)?;
+    if events != WORKFLOW_EVENTS {
+        return Err(format!(
+            "{WORKFLOW_PATH}: triggers must be {WORKFLOW_EVENTS:?}, found {events:?}"
+        ));
     }
 
     let jobs = mapping_value(workflow, "jobs")?;
@@ -153,20 +142,11 @@ fn validate_workflow(workflow: &serde_yaml_ng::Value) -> Result<(), String> {
     Ok(())
 }
 
-fn remove_workflow_path(
-    workflow: &mut serde_yaml_ng::Value,
-    event: &str,
-    path: &str,
-) -> Result<(), String> {
-    let event_value = mapping_value_mut(mapping_value_mut(workflow, "on")?, event)?;
-    let paths = mapping_value_mut(event_value, "paths")?
-        .as_sequence_mut()
-        .ok_or_else(|| format!("workflow on.{event}.paths must be a YAML sequence"))?;
-    let original_len = paths.len();
-    paths.retain(|entry| entry.as_str() != Some(path));
-    if paths.len() == original_len {
-        return Err(format!("workflow fixture path {path:?} was not present"));
-    }
+fn add_workflow_event(workflow: &mut serde_yaml_ng::Value, event: &str) -> Result<(), String> {
+    mapping_value_mut(workflow, "on")?
+        .as_mapping_mut()
+        .ok_or_else(|| "workflow triggers must be a YAML mapping".to_owned())?
+        .insert(event.into(), serde_yaml_ng::Value::Null);
     Ok(())
 }
 
@@ -461,20 +441,13 @@ fn ratchet_rejects_workflow_trigger_and_command_mutations() -> Result<(), Box<dy
     let workflow = workflow(&root)?;
     validate_workflow(&workflow).map_err(contract_error)?;
 
-    // Drive the mutation from REQUIRED_WORKFLOW_PATHS rather than from a
-    // hand-listed subset, so every required path — including this ratchet's own
-    // file, whose removal would stop the workflow re-running on changes to the
-    // very test enforcing it — is covered, and so a path added later cannot
-    // enter the requirement without also entering the proof.
-    for &event in WORKFLOW_EVENTS {
-        for &required in REQUIRED_WORKFLOW_PATHS {
-            let mut missing_path = workflow.clone();
-            remove_workflow_path(&mut missing_path, event, required).map_err(contract_error)?;
-            assert!(
-                validate_workflow(&missing_path).is_err(),
-                "removing the {required:?} trigger path from on.{event} must fail the contract"
-            );
-        }
+    for event in ["pull_request", "push", "merge_group"] {
+        let mut automatic = workflow.clone();
+        add_workflow_event(&mut automatic, event).map_err(contract_error)?;
+        assert!(
+            validate_workflow(&automatic).is_err(),
+            "an automatic {event} trigger must fail the contract"
+        );
     }
 
     let mut missing_command = workflow.clone();
