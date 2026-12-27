@@ -20,6 +20,7 @@ else:
 WORKFLOW = ".github/workflows/native-queue.yml"
 RESULT = "Perl LSP CI Result"
 BUDGET = 20 * 60
+ADMISSION = ["configuration", "conflicts", "formatting"]
 
 
 class Mismatch(ValueError):
@@ -42,6 +43,11 @@ def sha(value):
 def unique(pairs):
     require(len(pairs) == len(dict(pairs)), "duplicate receipt field")
     return dict(pairs)
+
+
+def canonical(value):
+    # Native plan digests and exact JSON comparisons must preserve scalar types.
+    return json.dumps(value, sort_keys=True, allow_nan=False).encode()
 
 
 def receipt(directory, filename, expected=None):
@@ -95,15 +101,19 @@ def native_readers():
             sys.path.remove(local)
 
 
+def verify_step(directory, plan, step, retained):
+    require(
+        step["reports"] == retained.reports(step["id"], plan, directory),
+        "wrong selected reports",
+    )
+
+
 def verify_reports(directory, plan, steps, reports):
     """Use the same trusted readers as the producer, including conditional evidence."""
     with native_readers() as (queue, retained, _):
         for phase in ("admission", "qualification"):
             for step in steps[phase]["results"]:
-                require(
-                    step["reports"] == retained.reports(step["id"], plan, directory),
-                    "wrong selected reports",
-                )
+                verify_step(directory, plan, step, retained)
         queue.validate_editors(plan, reports["product-run.json"], directory)
 
 
@@ -193,6 +203,32 @@ def verify_surface_command(report, head, source):
     )
 
 
+def require_empty_runtime_allowed(paths):
+    # An empty Cargo receipt can be legitimate for documentation. It
+    # cannot establish proof of a changed Rust source or build context.
+    if __package__:
+        from .queue_product_inputs import BUILD, CONTROL
+    else:
+        from queue_product_inputs import BUILD, CONTROL
+
+    require(
+        not any(p.endswith((".rs", "/Cargo.toml", "/Cargo.lock")) or p.startswith(BUILD + CONTROL)
+                for p in paths),
+        "missing runtime for changed Rust or CI inputs",
+    )
+
+
+def product_obligations(plan):
+    selected = plan["obligations"]
+    require(isinstance(selected, list) and names([r["id"] for r in selected]),
+            "invalid or duplicate product obligation")
+    for target in selected:
+        kind = target["kind"]
+        require(kind in ("product", "test", "doc", "check", "lint", "examples"), "unknown product type")
+        require((kind == "product") == target["id"].startswith("build:"), "wrong build obligation")
+    return selected
+
+
 def product(reports, plan, row):
     """Use trusted local verification code. Never import code from a downloaded run."""
     subject = plan["subject"]
@@ -234,19 +270,11 @@ def product(reports, plan, row):
         plan["paths"] and names(plan["paths"]) and record["plan"]["changed_paths"] == sorted(plan["paths"]),
         "stale product plan",
     )
-    selected = record["plan"]["obligations"]
-    require(
-        isinstance(selected, list)
-        and all(isinstance(t["id"], str) and t["id"] for t in selected)
-        and len({t["id"] for t in selected}) == len(selected),
-        "invalid or duplicate product obligation",
-    )
+    selected = product_obligations(record["plan"])
     results = []
     for target, actual in zip(selected, record["results"], strict=True):
         result = {"id": target["id"], "rebuilt": actual.get("rebuilt"), "fresh": actual.get("fresh")}
         kind = target["kind"]
-        require(kind in ("product", "test", "doc", "check", "lint", "examples"), "unknown product type")
-        require((kind == "product") == target["id"].startswith("build:"), "wrong build obligation")
         if kind == "product":
             require(
                 target["package"]
@@ -297,18 +325,7 @@ def product(reports, plan, row):
         extension(reports, identity, results)
     if not record["passed_cases"]:
         require(record["plan"]["runtime_packages"] == [], "missing selected runtime")
-        # An empty Cargo receipt can be legitimate for documentation. It
-        # cannot establish proof of a changed Rust source or build context.
-        if __package__:
-            from .queue_product_inputs import BUILD, CONTROL
-        else:
-            from queue_product_inputs import BUILD, CONTROL
-
-        require(
-            not any(p.endswith((".rs", "/Cargo.toml", "/Cargo.lock")) or p.startswith(BUILD + CONTROL)
-                    for p in plan["paths"]),
-            "missing runtime for changed Rust or CI inputs",
-        )
+        require_empty_runtime_allowed(plan["paths"])
         require(
             not selected or (len(results) == 1 and "extension" in results[0]),
             "zero-case or compile-only result",
@@ -324,7 +341,7 @@ def native(report, row, evidence, read):
     steps = checked_steps(directory, result)
     plan, subject = steps["plan"], steps["subject"]
     reports = {}
-    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    digest = hashlib.sha256(canonical(plan)).hexdigest()
     require(
         plan["schema"] == "native-queue.v1"
         and plan["run_id"] == str(rid)
@@ -361,7 +378,7 @@ def native(report, row, evidence, read):
         )
         if phase == "admission":
             require(
-                [s["id"] for s in items["results"]] == ["configuration", "conflicts", "formatting"],
+                [s["id"] for s in items["results"]] == ADMISSION,
                 "wrong admission sequence",
             )
         for step in items["results"]:
@@ -601,6 +618,78 @@ def prior_admission(row, current, read):
     )
 
 
+def verify_rejection_steps(directory, plan):
+    """Match perform()'s complete checkpoint, including work stopped by the failure."""
+    digest = hashlib.sha256(canonical(plan)).hexdigest()
+    require(plan["obligations"][:len(ADMISSION)] == ADMISSION, "wrong rejected admission")
+    selected = plan["obligations"][len(ADMISSION):]
+    passed = []
+    stopped = False
+    for phase, expected in (("admission", ADMISSION), ("qualification", selected)):
+        data = receipt(directory, phase + ".json")
+        steps = data["results"]
+        require(
+            data["phase"] == phase and data["plan_sha256"] == digest
+            and isinstance(steps, list) and len(steps) == len(expected),
+            "incomplete rejection phase",
+        )
+        for name, step in zip(expected, steps, strict=True):
+            if stopped:
+                require(step == {"id": name, "status": "unattempted"}, "work after rejection")
+                continue
+            seconds = step["seconds"]
+            require(
+                step["id"] == name and type(seconds) in (int, float) and 0 <= seconds < float("inf"),
+                "wrong or untimed rejection step",
+            )
+            if step["status"] == "failed":
+                require(
+                    phase == "qualification" and set(step) == {"id", "status", "seconds"},
+                    "invalid failed check",
+                )
+                stopped = True
+            else:
+                require(step["status"] == "passed", "unverified work before rejection")
+                passed.append(step)
+    require(stopped, "missing qualification failure")
+    return passed
+
+
+def verify_rejection_reports(directory, plan, passed):
+    """Check only reports for work that completed before the refusal."""
+    reports = {}
+    with native_readers() as (queue, retained, verifier):
+        from queue_product import SCHEMA
+
+        for step in passed:
+            retain_reports(directory, step, reports)
+            verify_step(directory, plan, step, retained)
+        if "product-plan.json" not in reports:
+            return
+        preview = reports["product-plan.json"]
+        identity = {k: plan["subject"][k] for k in ("base", "head", "tree")}
+        identity.update(run_id=plan["run_id"], run_attempt=plan["run_attempt"])
+        selection = preview["plan"]
+        selected = product_obligations(selection)
+        runtime = selection["runtime_packages"]
+        tested = {item["package"] for item in selected if item["kind"] == "test"}
+        require(
+            preview["schema"] == SCHEMA and preview["status"] == "planned"
+            and preview["subject"] == identity and preview["results"] == []
+            and all(type(preview[k]) is int and preview[k] == 0 for k in ("expected_cases", "passed_cases"))
+            and names(runtime) and tested.issubset(runtime) and bool(runtime) == bool(tested),
+            "wrong rejected product preview",
+        )
+        if not runtime:
+            require_empty_runtime_allowed(plan["paths"])
+        if "merge-suites.json" in reports:
+            source = Path(__file__).with_name(verifier.SCRIPT.name).read_bytes()
+            verify_surface_command(reports["merge-surface.json"], identity["head"], source)
+            verifier.validate(source.decode(), reports["merge-suites.json"])
+        if "product-run.json" in reports:
+            queue.validate_product(plan, preview, reports["product-run.json"])
+
+
 def rejected_singleton(report, row, landing, rows, earlier, read, evidence):
     """Bind a paid refusal to a subsequent singleton. No passing receipt exists."""
     head = row["head"]
@@ -612,7 +701,7 @@ def rejected_singleton(report, row, landing, rows, earlier, read, evidence):
     current, = landing["members"]
     require(
         not (directory / "result.json").exists()
-        and subject == plan["subject"] == receipt(directory, "current.json")
+        and canonical(subject) == canonical(plan["subject"]) == canonical(receipt(directory, "current.json"))
         and subject["phase"] == "qualification" and subject["queue_eligible"] is True
         and subject["base"] == landing["base"] and subject["head"] == head != landing["head"]
         and member["number"] == current["number"] and member["draft"] is False
@@ -625,21 +714,7 @@ def rejected_singleton(report, row, landing, rows, earlier, read, evidence):
         and plan["policy"] == landing["policy"] == read(f"contents/{WORKFLOW}?ref={head}")["sha"],
         "different failed attempt",
     )
-    digest = hashlib.sha256(json.dumps(plan, sort_keys=True, allow_nan=False).encode()).hexdigest()
-    executed = []
-    for phase in ("admission", "qualification"):
-        data = receipt(directory, phase + ".json")
-        require(data["phase"] == phase and data["plan_sha256"] == digest and data["results"],
-                "missing rejection phase")
-        executed.extend(data["results"])
-        if phase == "admission":
-            require([r["id"] for r in executed] == ["configuration", "conflicts", "formatting"],
-                    "wrong rejected admission")
-    require(
-        executed[-1]["status"] == "failed" and all(r["status"] == "passed" for r in executed[:-1])
-        and [r["id"] for r in executed] == plan["obligations"][:len(executed)],
-        "unverified failure boundary",
-    )
+    verify_rejection_reports(directory, plan, verify_rejection_steps(directory, plan))
     attempt = dict(row, base=subject["base"], tree=sha(subject["tree"]))
     _, _, links = group(attempt, [member], rows, read)
     link, = links
@@ -700,7 +775,8 @@ def prior_costs(report, rows, linked, read, evidence):
             require(type(member["head_repository_id"]) is int
                     and member["head_repository_id"] == report["repository_id"], "foreign head")
             rejected[number].append(key)
-        except (KeyError, IndexError, ValueError, OSError, TypeError, AttributeError, OverflowError):
+        except (KeyError, IndexError, ValueError, OSError, TypeError, AttributeError, OverflowError,
+                RecursionError, ImportError):
             continue
     for number, keys in rejected.items():
         if len(keys) == 1:
@@ -750,6 +826,7 @@ def attribute(report, read, evidence):
             OSError,
             AttributeError,
             ImportError,
+            RecursionError,
             TypeError,
             OverflowError,
         ) as error:

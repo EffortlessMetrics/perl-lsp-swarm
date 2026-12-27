@@ -193,7 +193,7 @@ class Acquisition(unittest.TestCase):
 
     def test_conflicting_run_in_saturated_overlapping_window_does_not_get_double_charged(self):
         api = Api(*(run(i + 1, i % 3, i % 3 + 1) for i in range(1200)))
-        api.runs[1].update(check_suite_id=1, display_title=f"Admission PR 9 @ {H}")
+        api.runs[1].update(name="CI", check_suite_id=1, display_title=f"Admission PR 9 @ {H}")
 
         def corrupt(path):
             payload = api(path)
@@ -205,7 +205,7 @@ class Acquisition(unittest.TestCase):
                     ]
             return payload
 
-        for conflict in ({"head_sha": M}, {"check_suite_id": 2}, {"check_suite_id": True},
+        for conflict in ({"name": "other"}, {"head_sha": M}, {"check_suite_id": 2}, {"check_suite_id": True},
                          {"display_title": f"Admission PR 10 @ {H}"}):
             with self.subTest(conflict=conflict):
                 report = actuals.Collection(REPO, at(0), at(2), at(100), corrupt, 2000).report()
@@ -336,6 +336,172 @@ class Acquisition(unittest.TestCase):
         self.assertIsNone(row["active_span_seconds"])
         item["conclusion"] = "success"
         self.assertIsNone(api.report()["runner_seconds"])
+
+    def cancelled_placeholder(self, *, end=30):
+        attempt = dict(run(7, outcome="cancelled", event="workflow_dispatch"), check_suite_id=81, name="CI")
+        api = Api(attempt)
+        assigned = dict(job(attempt, 71), started_at=at(1), completed_at=at(5))
+        listing = dict(
+            job(attempt, 72), created_at=at(30), started_at=at(30), completed_at=at(end),
+            runner_id=None, runner_name=None, runner_group_id=None, runner_group_name=None, steps=[],
+            node_id="CR_72", head_branch="main", workflow_name="CI",
+            url=f"https://api.github.com/repos/{REPO}/actions/jobs/72",
+            html_url=f"https://github.com/{REPO}/actions/runs/7/job/72",
+            run_url=f"https://api.github.com/repos/{REPO}/actions/runs/7",
+            check_run_url=f"https://api.github.com/repos/{REPO}/check-runs/72",
+        )
+        api.data["actions/runs/7/attempts/1/jobs"] = [assigned, listing]
+        details = api.data["actions/jobs/72"] = copy.deepcopy(listing)
+        check = api.data["check-runs/72"] = dict(
+            id=72, name=listing["name"], status="completed", conclusion="cancelled", head_sha=H,
+            check_suite={"id": 81}, app={"id": 15368}, started_at=at(30), completed_at=at(end),
+            node_id=listing["node_id"], url=listing["check_run_url"], html_url=listing["html_url"],
+            details_url=listing["html_url"],
+        )
+        return api, listing, details, check
+
+    def test_corroborated_null_cancellations_retain_times_without_occupying_a_runner(self):
+        for end in (30, 29):
+            with self.subTest(end=end):
+                api, _, _, _ = self.cancelled_placeholder(end=end)
+                report = api.report()
+                row, = report["attempts"]
+                self.assertEqual(report["sample_completeness"], "complete")
+                self.assertEqual(report["runner_seconds"], 4)
+                self.assertEqual(report["observed_failed_runner_seconds"], 4)
+                self.assertEqual(row["active_span_seconds"], 4)
+                self.assertEqual(row["conclusion"], "cancelled")
+                self.assertEqual([job["runner_seconds"] for job in row["jobs"]], [4, 0])
+                cancelled = row["jobs"][1]
+                self.assertTrue(cancelled["cancelled_before_assignment"])
+                self.assertEqual(cancelled["cancellation_check_run_id"], 72)
+                self.assertEqual(cancelled["started_at"], at(30))
+                self.assertEqual(cancelled["completed_at"], at(end))
+                self.assertEqual(api.calls[-2:], ["actions/jobs/72", "check-runs/72"])
+                self.assertEqual(report["requests"], 4)
+                self.assertIsNone(report["all_in_cost_per_landing"])
+
+    def test_null_cancellation_needs_explicit_no_runner_fields_and_placeholder_times(self):
+        for field, value in {
+            "runner_id": 0, "runner_group_id": 17, "runner_name": "", "runner_group_name": "hosted",
+            "steps": [{"conclusion": "cancelled"}], "created_at": at(29), "started_at": at(29),
+            "completed_at": at(31), "check_run_url": "https://example.org/check-runs/72",
+        }.items():
+            for remove in (False, True):
+                with self.subTest(field=field, remove=remove):
+                    api, listing, details, check = self.cancelled_placeholder()
+                    for source in (listing, details):
+                        if remove:
+                            del source[field]
+                        else:
+                            source[field] = value
+                    if field in ("started_at", "completed_at"):
+                        check[field] = value
+                    report = api.report()
+                    self.assertIsNone(report["runner_seconds"])
+                    self.assertEqual(report["observed_runner_seconds"], 4)
+        for end in (28, 31):
+            api, _, _, _ = self.cancelled_placeholder(end=end)
+            self.assertIsNone(api.report()["runner_seconds"])
+
+    def test_null_cancellation_refuses_conflicting_or_unavailable_witnesses(self):
+        for source, changes in (
+            ("job", {"id": 1, "run_attempt": True, "run_id": 8, "head_sha": G, "runner_id": 8,
+                     "node_id": "other", "url": "other", "html_url": "other", "run_url": "other",
+                     "head_branch": "other", "workflow_name": "other",
+                     "steps": [{}], "status": "queued", "conclusion": "success", "completed_at": at(31)}),
+            ("check", {"id": 73, "name": "other", "app": {"id": 1}, "check_suite": {"id": 82},
+                       "node_id": "other", "url": "other", "html_url": "other",
+                       "status": "queued", "conclusion": "skipped", "head_sha": G,
+                       "details_url": f"https://github.com/{REPO}/actions/runs/8/job/72",
+                       "started_at": at(29), "completed_at": at(30)}),
+        ):
+            for field, value in changes.items():
+                with self.subTest(source=source, field=field):
+                    api, _, details, check = self.cancelled_placeholder(end=29)
+                    target = details if source == "job" else check
+                    target[field] = value
+                    self.assertIsNone(api.report()["runner_seconds"])
+        for budget in (2, 3):
+            api, _, _, _ = self.cancelled_placeholder()
+            report = api.report(limit=budget)
+            self.assertEqual(report["requests"], budget)
+            self.assertIsNone(report["runner_seconds"])
+            self.assertEqual(report["observed_runner_seconds"], 4)
+
+    def test_null_cancellation_cannot_explain_a_different_attempt_or_an_assigned_job(self):
+        for change in (
+            {"check_suite_id": 82}, {"conclusion": "failure"}, {"updated_at": at(29)},
+            {"name": "other workflow"}, {"head_branch": "another-branch"},
+        ):
+            with self.subTest(change=change):
+                api, _, _, _ = self.cancelled_placeholder(end=29)
+                api.runs[0].update(change)
+                self.assertIsNone(api.report()["runner_seconds"])
+        api, _, _, _ = self.cancelled_placeholder()
+        api.runs[0]["run_attempt"] = 2
+        api.add(api.runs[0])
+        api.data["actions/runs/7/attempts/1"] = run(7, outcome="cancelled", event="workflow_dispatch")
+        self.assertIsNone(api.report()["attempts"][0]["runner_seconds"])
+        api, listing, _, _ = self.cancelled_placeholder(end=29)
+        listing["runner_id"] = 51
+        self.assertIsNone(api.report()["runner_seconds"])
+        listing.update(completed_at=at(39))
+        report = api.report()
+        self.assertEqual(report["runner_seconds"], 13)
+        self.assertFalse(report["attempts"][0]["jobs"][1]["cancelled_before_assignment"])
+        self.assertNotIn("actions/jobs/72", api.calls)
+
+    def test_missing_null_cancellation_read_keeps_later_assigned_cost_visible(self):
+        for endpoint in ("actions/jobs/72", "check-runs/72"):
+            with self.subTest(endpoint=endpoint):
+                api, _, _, _ = self.cancelled_placeholder()
+                api.data["actions/runs/7/attempts/1/jobs"].reverse()
+                del api.data[endpoint]
+                report = api.report()
+                self.assertIsNone(report["runner_seconds"])
+                self.assertEqual(report["observed_runner_seconds"], 4)
+                self.assertEqual(report["sample_completeness"], "partial_sample")
+
+    def test_null_cancellation_does_not_certify_an_unsettled_or_disputed_run(self):
+        for invalid in (None, "", 42):
+            with self.subTest(workflow=invalid):
+                api, listing, details, _ = self.cancelled_placeholder()
+                api.runs[0]["name"] = listing["workflow_name"] = details["workflow_name"] = invalid
+                self.assertIsNone(api.report()["runner_seconds"])
+        for mode in ("late", "disputed"):
+            with self.subTest(mode=mode):
+                api, _, _, _ = self.cancelled_placeholder()
+                if mode == "disputed":
+                    api.runs.append(dict(api.runs[0], head_sha=G))
+                else:
+                    api.runs[0]["updated_at"] = at(5001)
+                report = api.report()
+                self.assertIsNone(report["runner_seconds"])
+                self.assertFalse(any(
+                    job.get("cancellation_check_run_id") for row in report["attempts"] for job in row["jobs"]
+                ))
+                self.assertNotIn("actions/jobs/72", api.calls)
+
+    def test_repeated_placeholder_keeps_only_an_identical_observation(self):
+        for change in ({}, {"runner_id": 19}, {"run_id": 8}, {"run_attempt": True}, {"node_id": "other"}):
+            with self.subTest(change=change):
+                api, listing, _, _ = self.cancelled_placeholder(end=29)
+                api.data["actions/runs/7/attempts/1/jobs"].append(dict(listing, **change))
+                report = api.report()
+                self.assertIsNone(report["runner_seconds"])
+                self.assertEqual(report["observed_runner_seconds"], 4)
+                row, = report["attempts"]
+                first, second = row["jobs"]
+                self.assertEqual(first["runner_seconds"], 4)
+                if change:
+                    self.assertIsNone(second["runner_seconds"])
+                    self.assertFalse(second["cancelled_before_assignment"])
+                    self.assertNotIn("cancellation_check_run_id", second)
+                else:
+                    self.assertEqual(second["runner_seconds"], 0)
+                    self.assertTrue(second["cancelled_before_assignment"])
+                    self.assertEqual(second["cancellation_check_run_id"], 72)
 
     def test_jobless_cancellation_requires_same_completed_empty_actions_suite(self):
         item = dict(run(9, outcome="cancelled"), check_suite_id=149)
@@ -501,7 +667,7 @@ class Attribution(unittest.TestCase):
             self.docs[phase] = dict(
                 phase=phase,
                 plan_sha256=digest,
-                results=[dict(id=check, status="passed") for check in checks],
+                results=[dict(id=check, status="passed", seconds=0.5) for check in checks],
             )
         suite = {"kind": "lib", "name": "foo"}
         names = ["a", "b", "c"]
@@ -523,6 +689,9 @@ class Attribution(unittest.TestCase):
         product_plan = dict(
             schema="queue-product.v1",
             status="planned",
+            results=[],
+            expected_cases=0,
+            passed_cases=0,
             subject=dict(base=B, head=G, tree=TREE, run_id="2", run_attempt="1"),
             plan={
                 "changed_paths": list(plan["paths"]),
@@ -588,6 +757,7 @@ class Attribution(unittest.TestCase):
             "trusted-policy": ["non-rust", *(f"cp00-{m['number']}" for m in members)],
             "product": ["product-run"],
             "extension-tests": ["extension-tests"],
+            "public-api": ["api-filter"],
         }
         s = docs["subject"]
         docs.setdefault("formatter", {
@@ -617,7 +787,10 @@ class Attribution(unittest.TestCase):
 
         for phase in ("admission", "qualification"):
             for step in docs[phase]["results"]:
-                step["reports"] = {name + ".json": fingerprint(name) for name in reports.get(step["id"], [])}
+                if step["status"] == "passed":
+                    step["reports"] = {
+                        name + ".json": fingerprint(name) for name in reports.get(step["id"], [])
+                    }
         docs["result"]["step_sha256"] = {
             key + ".json": fingerprint(key) for key in ("subject", "plan", "admission", "qualification")
         }
@@ -635,7 +808,7 @@ class Attribution(unittest.TestCase):
         self.write(self.docs)
         return self.api.report(evidence=self.root)
 
-    def previous_attempts(self):
+    def previous_attempts(self, *, after_product=False):
         """Old admitted head, paid failure, cancelled edit and refreshed admission."""
         prior, rejected = "1" * 40, "2" * 40
         self.docs["subject"]["members"][0]["head_repository_id"] = 7
@@ -680,7 +853,17 @@ class Attribution(unittest.TestCase):
         )
         docs["plan"]["run_id"] = "4"
         self.changed_paths(rejected, docs["plan"]["paths"])
-        docs["qualification"]["results"][-1]["status"] = "failed"
+        docs["product-plan"]["subject"].update(head=rejected, tree="3" * 40, run_id="4")
+        if after_product:
+            for packet in (docs, self.docs):
+                packet["plan"]["obligations"].append("public-api")
+                packet["qualification"]["results"].append(dict(id="public-api", status="passed", seconds=1))
+            self.docs["api-filter"] = {"expected": ["foo"], "passed": ["foo"]}
+            self.bind(self.docs)
+            docs["product-run"]["subject"] = dict(docs["product-plan"]["subject"])
+        else:
+            del docs["product-run"]
+        docs["qualification"]["results"][-1].update(status="failed", seconds=1.25)
         self.bind(docs)
         folder = self.write(docs)
         (folder / "result.json").unlink()
@@ -711,6 +894,163 @@ class Attribution(unittest.TestCase):
             self.assertEqual(attempts[rid]["charged_to_pr"], 9)
             self.assertEqual(attempts[rid]["attribution"],
                              "rejected_singleton" if rid == 4 else "superseded_admission")
+
+    def test_charge_a_complete_producer_stop_once_at_each_qualification_position(self):
+        *_, folder = self.previous_attempts()
+        plan = json.loads((folder / "plan.json").read_bytes())
+        selected = plan["obligations"][3:]
+        for index, failed in enumerate(selected):
+            with self.subTest(failed=failed), attribution.native_readers() as (queue, _, _):
+                # Use the producer's actual checkpoint on failure, without starting a job.
+                refusal = RuntimeError("selected check failed")
+                with (
+                    patch.dict("os.environ", GH_TOKEN=""),
+                    patch("builtins.print"),
+                    patch.object(queue, "execute", side_effect=[None] * index + [refusal]) as execute,
+                    self.assertRaisesRegex(RuntimeError, "selected check failed"),
+                ):
+                    queue.perform("qualification", plan, folder)
+                self.assertEqual([call.args[0] for call in execute.call_args_list], selected[:index + 1])
+                record = json.loads((folder / "qualification.json").read_bytes())
+                self.assertEqual(
+                    record["results"][index + 1:],
+                    [{"id": name, "status": "unattempted"} for name in selected[index + 1:]],
+                )
+                report = self.measure()
+                self.assertEqual(report["unmatched"], [])
+                row, = [r for r in report["attempts"] if r["run_id"] == 4]
+                self.assertEqual(row["attribution"], "rejected_singleton")
+                self.assertEqual(row["charged_to_pr"], 9)
+                self.assertEqual(row["qualification"], "REJECTED")
+                self.assertEqual(report["runner_seconds"], 1218)
+                self.assertEqual(report["observed_failed_runner_seconds"], 10)
+                self.assertEqual(report["verified_change_numbers"], [9])
+                self.assertEqual(report["qualification_attempts_with_receipts"], 1)
+                self.assertEqual(report["qualification_distributions"][0]["count"], 1)
+                self.assertIsNone(report["all_in_cost_per_landing"])
+
+    def test_only_a_complete_ordered_stopped_phase_can_link_a_rejection(self):
+        *_, folder = self.previous_attempts()
+        path = folder / "qualification.json"
+        phase = json.loads(path.read_bytes())
+        plan, policy, product = phase["results"]
+        first = dict(id=plan["id"], status="failed", seconds=0)
+        stop = dict(id=policy["id"], status="failed", seconds=1)
+        untouched = dict(id=product["id"], status="unattempted")
+        idle = dict(id=policy["id"], status="unattempted")
+        for case, rows in (
+            ("first only", [first]),
+            ("truncated", [plan, stop]),
+            ("reordered", [plan, untouched, stop]),
+            ("swapped untouched", [first, untouched, idle]),
+            ("repeated", [plan, stop, dict(untouched, id=stop["id"])]),
+            ("extra", [plan, stop, untouched, untouched]),
+            ("skipped", [plan, stop, dict(untouched, status="skipped")]),
+            ("continued", [plan, stop, dict(untouched, status="passed")]),
+            ("second failure", [plan, stop, product]),
+            ("unstarted before refusal", [dict(first, status="unattempted"), stop, untouched]),
+            ("never failed", [plan, policy, dict(product, status="passed", reports={})]),
+            ("wrong timing before failure", [dict(plan, seconds=False), stop, untouched]),
+            ("missing proof before failure", [dict(plan, reports={}), stop, untouched]),
+            ("substituted proof", [dict(plan, reports={"product-plan.json": "b" * 64}), stop, untouched]),
+            ("measured after stop", [plan, stop, dict(untouched, seconds=0)]),
+            ("proof after stop", [plan, stop, dict(untouched, reports={})]),
+            ("proof on failure", [plan, policy, dict(product, reports={})]),
+            ("no failure time", [plan, policy, {"id": product["id"], "status": "failed"}]),
+            ("invalid time", [plan, policy, dict(product, seconds=True)]),
+            ("negative time", [plan, policy, dict(product, seconds=-1)]),
+            ("nonfinite time", [plan, policy, dict(product, seconds=float("inf"))]),
+        ):
+            with self.subTest(case=case):
+                path.write_text(json.dumps(dict(phase, results=rows)))
+                self.unallocated(4)
+
+    def test_qualification_cost_requires_a_complete_successful_admission(self):
+        *_, folder = self.previous_attempts()
+        admission = folder / "admission.json"
+        qualification = folder / "qualification.json"
+        start = json.loads(admission.read_bytes())
+        end = json.loads(qualification.read_bytes())
+        checks = start["results"]
+        work = end["results"]
+        failure = dict(id="formatting", status="failed", seconds=1)
+        stopped = [dict(id=row["id"], status="unattempted") for row in work]
+        untimed = dict(checks[-1])
+        del untimed["seconds"]
+        for case, before, after in (
+            ("failed admission", [*checks[:-1], failure], stopped),
+            ("crossed boundary", checks[:-1], [checks[-1], *work]),
+            ("extra admission", [*checks, work[0]], work[1:]),
+            ("out of order", checks[::-1], work),
+            ("missing timing", [*checks[:-1], untimed], work),
+        ):
+            with self.subTest(case=case):
+                admission.write_text(json.dumps(dict(start, results=before)))
+                qualification.write_text(json.dumps(dict(end, results=after)))
+                self.unallocated(4)
+
+    def test_rejected_group_needs_its_own_preview_even_with_recomputed_digests(self):
+        *_, folder = self.previous_attempts()
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        preview = docs["product-plan"]
+        no_tests = dict(preview["plan"], runtime_packages=[])
+        self.assertEqual(self.measure()["unmatched"], [])
+        for field, value in (
+            ("subject", self.docs["product-plan"]["subject"]),
+            ("subject", dict(preview["subject"], run_attempt="2")),
+            ("subject", dict(preview["subject"], tree=TREE)),
+            ("status", "failed"),
+            ("schema", "unknown"),
+            ("plan", {"changed_paths": self.docs["plan"]["paths"]}),
+            ("plan", dict(preview["plan"], obligations=[])),
+            ("plan", dict(no_tests, obligations=[])),
+            ("plan", dict(no_tests, obligations=[{"id": "lint:lib", "kind": "lint"}])),
+            ("plan", dict(no_tests, obligations=[{"id": "build:perllsp", "kind": "product"}])),
+            ("plan", dict(preview["plan"], obligations=preview["plan"]["obligations"] * 2)),
+            ("plan", dict(preview["plan"], obligations=[{"id": "invented"}])),
+            ("plan", dict(preview["plan"], obligations=[{"id": "invented", "kind": "other"}])),
+            ("plan", dict(preview["plan"], runtime_packages=["foreign"])),
+            ("results", [{"status": "passed"}]),
+            ("passed_cases", True),
+        ):
+            with self.subTest(field=field, value=value), patch.dict(preview, {field: value}):
+                self.rewrite_refusal(docs)
+                self.unallocated(4)
+
+    def test_empty_runtime_before_a_refusal_is_valid_for_documentation(self):
+        *_, folder = self.previous_attempts()
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        paths = ["docs/ci/example.md"]
+        self.changed_paths(docs["subject"]["head"], paths)
+        docs["plan"]["paths"] = paths
+        docs["product-plan"]["plan"].update(changed_paths=paths, obligations=[], runtime_packages=[])
+        self.rewrite_refusal(docs)
+        self.assertEqual(self.measure()["unmatched"], [])
+
+    def test_product_must_be_verified_if_a_later_check_failed(self):
+        *_, folder = self.previous_attempts(after_product=True)
+        docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
+        self.assertEqual(self.measure()["unmatched"], [])
+        for field, value in (
+            ("status", "failed"),
+            ("subject", self.docs["product-run"]["subject"]),
+            ("results", []),
+            ("passed_cases", 0),
+        ):
+            with self.subTest(field=field), patch.dict(docs["product-run"], {field: value}):
+                self.rewrite_refusal(docs)
+                self.unallocated(4)
+
+    def test_malformed_refusal_preserves_spend_without_linking_it(self):
+        *_, folder = self.previous_attempts()
+        path = folder / "current.json"
+        current = json.loads(path.read_bytes())
+        current["members"][0]["admission"]["attempt"] = True
+        for case, data in (("boolean", json.dumps(current)), ("nested", "[" * 4000 + "]" * 4000)):
+            with self.subTest(case=case):
+                path.write_text(data)
+                self.unallocated(4)
+                self.assertEqual(self.measure()["runner_seconds"], 1218)
 
     def test_no_allocation_with_stale_or_missing_failed_receipts(self):
         *_, folder = self.previous_attempts()
@@ -846,6 +1186,11 @@ class Attribution(unittest.TestCase):
                          [(3, 1), (3, 2), (4, 1)])
         self.assertIsNone(report["window_runner_seconds_per_verified_change"])
 
+    def rewrite_refusal(self, docs):
+        docs["result"] = {}
+        self.bind(docs)
+        (self.write(docs) / "result.json").unlink()
+
     def test_two_failed_groups_cannot_claim_the_same_earlier_admission(self):
         _, rejected, _, _, folder = self.previous_attempts()
         other = dict(rejected, id=7)
@@ -853,9 +1198,8 @@ class Attribution(unittest.TestCase):
         self.api.add(other)
         docs = {f.stem: json.loads(f.read_bytes()) for f in folder.glob("*.json")}
         docs["plan"]["run_id"] = "7"
-        docs["result"] = {}
-        self.bind(docs)
-        (self.write(docs) / "result.json").unlink()
+        docs["product-plan"]["subject"]["run_id"] = "7"
+        self.rewrite_refusal(docs)
         self.unallocated(4)
         self.unallocated(7)
 

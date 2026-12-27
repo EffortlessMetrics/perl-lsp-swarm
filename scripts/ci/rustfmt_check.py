@@ -20,6 +20,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
@@ -682,6 +685,76 @@ def build_failure_receipt(
     return receipt
 
 
+def formatter_runs(
+    manifests: list[dict[str, object]],
+    runner: Runner,
+    *,
+    targets: Sequence[dict[str, object]],
+    cargo: Path,
+    root: Path,
+    env: dict[str, str],
+) -> Iterator[tuple[dict[str, object], list[dict[str, object]]]]:
+    """Run check-only processes in parallel, with one deadline and inventory-ordered results."""
+
+    def check(manifest: dict[str, object]) -> tuple[dict[str, object], list[dict[str, object]]]:
+        if runner.remaining() <= 0:
+            return {
+                "package": manifest["package"],
+                "manifest": manifest["manifest"],
+                "status": "instrument_failure",
+                "reason": "total timeout exhausted before formatter run",
+                "command": [],
+                "exit_code": None,
+                "signal": None,
+                "timed_out": True,
+                "spawn_error": None,
+                "stdout_truncated": False,
+                "stderr_truncated": False,
+            }, []
+        command = [
+            str(cargo),
+            "fmt",
+            "--manifest-path",
+            str(manifest["manifest"]),
+            "--",
+            "--check",
+        ]
+        try:
+            result = runner.run(command, cwd=root, env=env)
+            return classify_fmt_run(result, root=root, manifest=manifest)
+        except (EvidenceError, InstrumentError):
+            raise
+        except RuntimeError as error:
+            raise InstrumentError(f"formatter worker failed for {manifest['manifest']}: {error}") from error
+
+    try:
+        available = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        available = os.cpu_count() or 1
+    workers = max(1, min(4, available, len(manifests)))
+    if workers == 1:
+        yield from map(check, manifests)
+        return
+    # Start one batch of large packages early. Leave the other batch
+    # available in inventory order even if every early result is needed last.
+    counts = Counter(target["manifest"] for target in targets)
+    indices = range(len(manifests))
+    ranked = sorted(indices, key=lambda i: counts[manifests[i]["manifest"]], reverse=True)
+    first = ranked[:workers]
+    schedule = iter(first + [i for i in indices if i not in first])
+    pending = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for i in indices:
+            for position in schedule:
+                try:
+                    pending[position] = pool.submit(check, manifests[position])
+                except RuntimeError as error:
+                    raise InstrumentError(f"could not schedule formatter: {error}") from error
+                if len(pending) == 2 * workers:
+                    break
+            yield pending.pop(i).result()
+
+
 def execute(args: argparse.Namespace) -> tuple[dict[str, object], int]:
     root = args.root.resolve(strict=True)
     if not root.is_dir():
@@ -782,34 +855,9 @@ def execute(args: argparse.Namespace) -> tuple[dict[str, object], int]:
     findings: list[dict[str, object]] = []
     instrument_failures: list[dict[str, object]] = []
     findings_truncated = False
-    for manifest in manifests:
-        if runner.remaining() <= 0:
-            row = {
-                "package": manifest["package"],
-                "manifest": manifest["manifest"],
-                "status": "instrument_failure",
-                "reason": "total timeout exhausted before formatter run",
-                "command": [],
-                "exit_code": None,
-                "signal": None,
-                "timed_out": True,
-                "spawn_error": None,
-                "stdout_truncated": False,
-                "stderr_truncated": False,
-            }
-            runs.append(row)
-            instrument_failures.append(row)
-            continue
-        command = [
-            str(args.cargo),
-            "fmt",
-            "--manifest-path",
-            str(manifest["manifest"]),
-            "--",
-            "--check",
-        ]
-        result = runner.run(command, cwd=root, env=env)
-        row, row_findings = classify_fmt_run(result, root=root, manifest=manifest)
+    for row, row_findings in formatter_runs(
+        manifests, runner, targets=targets, cargo=args.cargo, root=root, env=env
+    ):
         runs.append(row)
         if row_findings and len(findings) + len(row_findings) > args.max_findings:
             if not findings_truncated:

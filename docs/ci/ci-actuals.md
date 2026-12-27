@@ -198,15 +198,28 @@ once. A skipped job contributes zero only with explicit null identifiers
 and names for the runner and group and an empty step list. Missing fields
 or conflicting assignment data make the sample partial. A settled skipped,
 startup-failed or approval-blocked attempt with a complete zero-count jobs
-response has zero assigned seconds. A cancelled job counts its full assigned
-interval unless both runner identifiers are explicitly zero, both names are
-empty and the step list is empty. In this case retain the cancellation with
-zero occupied seconds and exclude it from the active span. A cancelled run
-with no jobs also needs a single attempt and an independently empty, cancelled
-Actions check suite on the same repository and head, including all check
-runs. Keep its original conclusion and suite ID. Missing pages or unexplained
-empty job sets leave the sample incomplete. Concurrent jobs
-add independently. `active_span_seconds` measures first start to last end.
+response has zero assigned seconds. A cancelled job with an assigned runner
+contributes its full interval. The reader recognizes two kinds of cancellation
+before assignment. Both keep the cancelled conclusion and original times,
+contribute zero occupied seconds and stay outside the active span.
+
+* Both runner and group IDs are zero, both names are empty strings,
+  the steps list is empty and the interval is valid.
+* All four fields are explicitly null and the steps list is empty. In a
+  settled, cancelled run with exactly one attempt, GitHub may use the job
+  creation time as its start and report completion in that second or the
+  second before. Both times must be inside the attempt. The reader checks
+  the individual job and its GitHub Actions check run against the attempt
+  page, including the job, run, suite and head identities, names, times and
+  conclusions. It records `cancellation_check_run_id` only on agreement.
+  Both reads and any retries count toward the request limit. Missing or
+  conflicting evidence leaves the sample partial. See [#19975](https://github.com/EffortlessMetrics/perl-lsp-swarm/issues/19975).
+
+A cancelled run with no jobs also needs a single attempt and an independently
+empty, cancelled Actions check suite on the same repository and head,
+including all check runs. Keep its original conclusion and suite ID. Missing
+pages or unexplained empty job sets leave the sample incomplete. Concurrent
+jobs add independently. `active_span_seconds` measures first start to last end.
 `elapsed_seconds` uses the workflow attempt's start through its recorded
 update, which can include waiting. `first_failed_step_seconds` is the
 first observed failing step completion relative to that start, when
@@ -306,10 +319,20 @@ existing qualification verdict intact.
   or a verified ancestor. This includes paid cancelled or failed checks.
 - A `rejected_singleton` also needs the earlier group's evidence directory.
   Its actual parent, tree, queue entry, prior admission, workflow policy
-  and attempted obligation sequence must reconcile. The reader requires
-  matching initial and final subjects, the same planned obligations as the
-  later landing, one terminal failure and no passing result. The group
-  remains `REJECTED` and adds no qualifying sample or accepted change.
+  and complete obligation sequence must reconcile. The initial and final
+  subjects must match, and the later landing must have the same planned
+  obligations. Admission must pass. Qualification records every selected
+  check in order, with successes up to one failure and only
+  `unattempted` rows after it. Attempted checks need timings. The reader
+  verifies each successful check's selected reports against retained
+  bytes. A completed product preview must identify the rejected tree and
+  attempt. For a Rust or CI input that requires runtime tests, a build
+  or lint check alone cannot satisfy the preview. A completed product
+  run must pass verification against that preview even if a later
+  check failed. The failed row has no report map.
+  Each unattempted row contains only its ID and status. A truncated list
+  or a passing final result prevents allocation. The group remains
+  `REJECTED` and adds no qualifying sample or accepted change.
 
 Both annotations set `charged_to_pr` on the original row. The seconds were
 already included in the window total. Do not sum them a second time.
