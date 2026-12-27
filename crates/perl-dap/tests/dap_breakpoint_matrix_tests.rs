@@ -12,6 +12,10 @@ use perl_dap::protocol::{SetBreakpointsArguments, Source, SourceBreakpoint};
 use std::io::Write;
 use tempfile::NamedTempFile;
 
+#[cfg(feature = "dap-phase2")]
+#[path = "common/breakpoint_benchmark.rs"]
+mod breakpoint_benchmark;
+
 /// Helper to create a temporary Perl file and set breakpoints
 fn create_test_file_and_set_breakpoints(
     content: &str,
@@ -326,6 +330,7 @@ fn test_breakpoint_file_not_found() -> Result<()> {
 #[cfg(feature = "dap-phase2")]
 mod dap_breakpoint_matrix_phase2 {
     use super::*;
+    use breakpoint_benchmark::{BLANK_LINE, LARGE, MEDIUM, SMALL};
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -441,28 +446,44 @@ print $x;
     #[test]
     // AC:14
     fn test_performance_benchmark_baselines() -> Result<()> {
-        let fixtures = [
-            ("performance/small_file.pl", vec![5, 10, 20]),
-            ("performance/medium_file.pl", vec![10, 50, 100]),
-            ("performance/large_file.pl", vec![10, 100, 500]),
-        ];
-
-        // 300 ms was set for the repository's opt-level 1 profile. The merge
-        // queue exports opt-level 0, where parsing the 19,939-line large file
-        // alone takes longer than that (280 to 590 ms measured).
-        let unoptimized =
-            std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
+        let fixtures = [(SMALL, [5, 10, 20]), (MEDIUM, [10, 50, 100]), (LARGE, [10, 100, 500])];
 
         for (fixture, lines) in fixtures {
-            let large = fixture == "performance/large_file.pl";
-            let budget = Duration::from_millis(if unoptimized && large { 1500 } else { 300 });
-            let path = fixture_path(fixture);
+            let path = breakpoint_benchmark::checked_path(fixture)?;
             let start = Instant::now();
             let breakpoints = set_breakpoints(&path, &lines);
             let elapsed = start.elapsed();
-            assert_eq!(breakpoints.len(), lines.len());
-            assert!(elapsed < budget, "breakpoint baseline too slow for {fixture}: {:?}", elapsed);
+
+            assert_eq!(breakpoints.len(), lines.len(), "{fixture}");
+            for (bp, line) in breakpoints.iter().zip(lines) {
+                // The first requested line is blank and the next two are executable.
+                let blank = line == lines[0];
+                assert_eq!(bp.line, line, "{fixture}");
+                assert_eq!(bp.verified, !blank, "{fixture}:{line} verification: {bp:?}");
+                assert_eq!(bp.message.as_deref(), blank.then_some(BLANK_LINE), "{fixture}:{line}");
+            }
+            breakpoint_benchmark::check_elapsed(fixture, elapsed)?;
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_breakpoint_benchmark_budgets() {
+        for (level, limits) in [
+            (None, [300; 3]),
+            (Some("1"), [300; 3]),
+            (Some("unknown"), [300; 3]),
+            (Some("00"), [300; 3]),
+            (Some("0"), [300, 300, 1_500]),
+        ] {
+            for (file, ms) in [SMALL, MEDIUM, LARGE].into_iter().zip(limits) {
+                let fits =
+                    |elapsed| breakpoint_benchmark::check_budget(file, level, elapsed).is_ok();
+                let limit = Duration::from_millis(ms);
+                assert!(fits(limit - Duration::from_nanos(1)), "{file} {level:?} below {limit:?}");
+                assert!(!fits(limit), "{file} {level:?} at {limit:?}");
+                assert_eq!(fits(Duration::from_millis(512)), ms == 1_500, "{file} {level:?}");
+            }
+        }
     }
 }

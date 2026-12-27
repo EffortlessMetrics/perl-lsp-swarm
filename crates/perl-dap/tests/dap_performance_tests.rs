@@ -5,8 +5,13 @@
 //! Run with: `cargo test -p perl-dap --features dap-phase2`
 
 #[cfg(feature = "dap-phase2")]
+#[path = "common/breakpoint_benchmark.rs"]
+mod breakpoint_benchmark;
+
+#[cfg(feature = "dap-phase2")]
 mod dap_performance {
-    use anyhow::Result;
+    use super::breakpoint_benchmark::{self, BLANK_LINE, LARGE};
+    use anyhow::{Context, Result};
     use perl_dap::debug_adapter::{DapMessage, DebugAdapter};
     use serde_json::json;
     use std::io::Write;
@@ -259,9 +264,7 @@ mod dap_performance {
     #[tokio::test]
     // AC:15
     async fn test_large_file_benchmarks() -> Result<()> {
-        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/performance/large_file.pl");
-        let fixture_path = fixture.to_string_lossy().to_string();
+        let fixture_path = breakpoint_benchmark::checked_path(LARGE)?;
 
         let mut adapter = DebugAdapter::new();
         let start = Instant::now();
@@ -274,18 +277,24 @@ mod dap_performance {
             })),
         );
         let elapsed = start.elapsed();
-        match response {
-            DapMessage::Response { success, .. } => assert!(success),
-            _ => anyhow::bail!("expected setBreakpoints response"),
+        let body = match response {
+            DapMessage::Response { success: true, body: Some(body), .. } => body,
+            other => anyhow::bail!("expected successful setBreakpoints response, got {other:?}"),
+        };
+        let breakpoints = body["breakpoints"].as_array().context("missing breakpoints array")?;
+        // No engine has acknowledged these breakpoints. Only executable lines are pending.
+        const PENDING: &str = "Breakpoint is pending debugger launch";
+        let expected = [(10, BLANK_LINE), (100, PENDING), (500, PENDING)];
+        assert_eq!(breakpoints.len(), expected.len());
+        for (bp, (line, message)) in breakpoints.iter().zip(expected) {
+            assert_eq!(bp["line"], line, "{bp}");
+            assert_eq!(
+                bp["verified"], false,
+                "expected an unverified breakpoint before launch: {bp}"
+            );
+            assert_eq!(bp["message"], message, "{LARGE}:{line}");
         }
-        // 300 ms was set for the repository's opt-level 1 profile. The merge
-        // queue exports opt-level 0, where parsing this 19,939-line file alone
-        // takes about that long (280 to 500 ms measured).
-        let unoptimized =
-            std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0");
-        let budget = Duration::from_millis(if unoptimized { 1500 } else { 300 });
-        assert!(elapsed < budget, "large-file breakpoint operation too slow: {:?}", elapsed);
-        Ok(())
+        breakpoint_benchmark::check_elapsed(LARGE, elapsed)
     }
 
     /// Tests feature spec: DAP_IMPLEMENTATION_SPECIFICATION.md#ac15-memory-footprint
