@@ -445,36 +445,36 @@ fn check_policy_message(receipt: Option<Value>, expected_evidence: &str) -> Resu
         .get("user_message")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow::anyhow!("missing user message: {result}"))?;
-    ensure!(
-        message.contains("\nProvider policy summary:\n"),
-        "static defaults must be identified as policy: {message}"
-    );
-    ensure!(
-        message.starts_with(expected_evidence),
-        "request evidence must lead the message: {message}"
-    );
-    if let Some(detail) = expected_detail {
-        let (evidence, policy) = message
-            .split_once("\nProvider policy summary:\n")
-            .ok_or_else(|| anyhow::anyhow!("missing policy boundary: {message}"))?;
+    ensure!(message.contains(expected_evidence), "request evidence must be shown: {message}");
+    if expected_freshness.is_none() {
         ensure!(
-            evidence.contains(&format!("Request detail: {detail}")),
-            "request detail must be in the evidence section: {message}"
+            message.starts_with(&format!("{expected_evidence}\nProvider policy summary:\n")),
+            "static defaults must be identified as policy: {message}"
         );
+    } else {
+        // Policy defaults next to request evidence read as the request's own
+        // outcome, so a message with evidence must not carry them at all.
         ensure!(
-            !policy.contains(&detail) && message.matches(&detail).count() == 1,
-            "request detail must not be duplicated or labeled as policy: {message}"
+            !message.contains("Provider policy summary") && !message.contains("Confidence: high"),
+            "policy defaults must not describe a recorded request: {message}"
+        );
+    }
+    if let Some(detail) = expected_detail {
+        ensure!(
+            message.matches(&format!("Request detail: {detail}")).count() == 1
+                && message.matches(&detail).count() == 1,
+            "request detail must be shown exactly once: {message}"
         );
         for (field, marker) in
             [("receipt_id", "caller-receipt-marker"), ("scenario", "caller-scenario-marker")]
         {
             // #15547 originally required the markers in the evidence section.
             // #2758 / #16580 keep receipt_id and scenario structured-only so
-            // installed popups stay self-contained; they must not appear in
-            // evidence or in the static policy summary.
+            // installed popups stay self-contained; they must not appear in the
+            // message.
             ensure!(
-                !evidence.contains(marker) && !policy.contains(marker),
-                "caller context must remain structured, not in evidence or policy: {message}"
+                !message.contains(marker),
+                "caller context must remain structured, not in the message: {message}"
             );
             ensure!(
                 result.get(field).and_then(Value::as_str) == Some(marker),

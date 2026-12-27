@@ -18,6 +18,8 @@ type RegistrationHandler = (
 
 type CapturedOptions = {
   middleware?: {
+    provideRenameEdits?: (...args: unknown[]) => Promise<unknown>;
+    provideDefinition?: (...args: unknown[]) => Promise<unknown>;
     handleRegisterCapability?: RegistrationHandler;
     workspace?: {
       configuration?: ConfigurationHandler;
@@ -83,6 +85,55 @@ function installScopedConfiguration(byScope: Record<string, Record<string, unkno
     },
   );
 }
+
+/**
+ * VS Code shows a rejected rename's message, and only "No result." for a null
+ * edit. A failed rename must therefore stay a failure (#14446).
+ */
+describe('provider failures at the editor boundary (#14446)', () => {
+  const document = { uri: vscode.Uri.parse('file:///workspace/a.pl') };
+
+  beforeEach(() => {
+    captured.options = undefined;
+    installScopedConfiguration({ '': {} });
+    createLanguageClient('/usr/local/bin/perllsp');
+    _setLanguageClientLifecycleForTest({ snapshot: { state: 'running' } } as unknown as Parameters<
+      typeof _setLanguageClientLifecycleForTest
+    >[0]);
+  });
+
+  afterEach(() => {
+    _setLanguageClientLifecycleForTest(undefined);
+  });
+
+  const renameWith = async (next: () => Promise<unknown>): Promise<unknown> =>
+    captured.options!.middleware!.provideRenameEdits!(document, {}, '1 bad', {}, next);
+
+  test('a failed rename rejects with the server reason', async () => {
+    const failure = new Error('Invalid identifier: 1 bad');
+    await expect(
+      renameWith(async () => {
+        throw failure;
+      }),
+    ).rejects.toBe(failure);
+  });
+
+  test('a cancelled rename stays quiet', async () => {
+    await expect(
+      renameWith(async () => {
+        throw Object.assign(new Error('cancelled'), { code: -32800 });
+      }),
+    ).resolves.toBeNull();
+  });
+
+  test('a failed definition still falls back to an empty editor result', async () => {
+    await expect(
+      captured.options!.middleware!.provideDefinition!(document, {}, {}, async () => {
+        throw new Error('failed');
+      }),
+    ).resolves.toBeNull();
+  });
+});
 
 /**
  * Reachability contract for the folder-owned configuration transport (#14447).
