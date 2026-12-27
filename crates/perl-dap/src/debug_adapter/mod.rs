@@ -538,16 +538,22 @@ impl DebugAdapter {
     ///   a reservation still outstanding at delivery time via
     ///   `terminated_delivery_is_current` (an old session's terminal event must
     ///   not leak into a newer client conversation), and
-    /// - re-arms the gate so the *next* client terminal request is acknowledged
-    ///   with its own `terminated` event (#383 terminate-idempotency matrix,
-    ///   re-established by #12082 after the gate landed without moving the
-    ///   matrix).
+    /// - latches the emission gate for the closed terminal generation so a
+    ///   repeated client `terminate`/`disconnect` is idempotent and cannot
+    ///   publish a second `terminated` event (#9765 / #2321 / #8691).
     ///
-    /// Without this close, a second successful `terminate` could never emit:
-    /// the first request left `emitted` latched with no live session left to
-    /// reset it (`clear_active_session_state` does not touch the gate).
+    /// A genuinely new debug session reopens the gate through
+    /// `admit_terminal_lifecycle` after launch or attach. Other generation
+    /// advances (`begin_session_generation_with_reason`,
+    /// `invalidate_session_generation_if_current`) also clear `emitted` while
+    /// `terminal_committed` stays set; that pre-existing path is not closed
+    /// here.
     pub(super) fn close_terminal_session_generation(&self, reason: &'static str) {
         self.begin_session_generation_with_reason(reason);
+        let mut state = lock_or_recover(&self.termination_state, "debug_adapter.termination_state");
+        if state.terminal_committed {
+            state.emitted = true;
+        }
     }
 
     pub(super) fn retire_pending_terminal_before_request(&self, command: &str) {
@@ -562,7 +568,9 @@ impl DebugAdapter {
     }
 
     fn admit_terminal_lifecycle(&self) {
-        lock_or_recover(&self.termination_state, "terminal_lifecycle").terminal_committed = false;
+        let mut state = lock_or_recover(&self.termination_state, "terminal_lifecycle");
+        state.terminal_committed = false;
+        state.emitted = false;
     }
 
     /// Return the current session generation for event-handler threads.
@@ -3749,5 +3757,41 @@ print "result: $final\n";
     fn test_u32_to_i32_saturating_above_max() {
         assert_eq!(DebugAdapter::u32_to_i32_saturating(i32::MAX as u32 + 1), i32::MAX);
         assert_eq!(DebugAdapter::u32_to_i32_saturating(u32::MAX), i32::MAX);
+    }
+
+    /// #9765 in the required `--lib` lane: one terminal transition per session
+    /// generation emits at most one `terminated` event, however many terminal
+    /// requests follow. A latch that re-arms on close (the pre-#9765 matrix)
+    /// emits a second event here.
+    #[test]
+    fn repeated_terminal_requests_emit_one_terminated_event() -> Result<(), Box<dyn Error>> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let mut adapter = DebugAdapter::new();
+        adapter.set_event_sender(tx);
+        let count_terminated = |rx: &std::sync::mpsc::Receiver<DapMessageWithEpoch>| {
+            let mut n = 0;
+            while let Ok((message, _)) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                if matches!(&message, DapMessage::Event { event, .. } if event == "terminated") {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        let responses = [
+            adapter.handle_request(1, "terminate", Some(serde_json::json!({ "restart": false }))),
+            adapter.handle_request(2, "terminate", Some(serde_json::json!({ "restart": true }))),
+            adapter.handle_request(3, "disconnect", None),
+        ];
+        for response in &responses {
+            if !matches!(response, DapMessage::Response { success: true, .. }) {
+                return Err(format!("terminal request must still succeed: {response:?}").into());
+            }
+        }
+        let emitted = count_terminated(&rx);
+        if emitted != 1 {
+            return Err(format!("expected exactly one terminated event, got {emitted}").into());
+        }
+        Ok(())
     }
 }
