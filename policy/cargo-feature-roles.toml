@@ -247,7 +247,7 @@ crate = "perl-lsp-rs"
 name = "expose_lsp_test_api"
 role = "test_only"
 owner = "#8409"
-consumers = ["cfg_gated", "composition"]
+consumers = ["cfg_gated", "composition", "required_features"]
 migration = "Rename or retire under #8411; Cargo features must not encode roadmap or test status."
 note = "Widest test-only surface in the workspace; forwards to perl-parser/expose_lsp_test_api."
 
@@ -382,7 +382,7 @@ crate = "perl-lsp-rs"
 name = "workspace"
 role = "build_composition"
 owner = "#8409"
-consumers = ["cfg_gated", "propagated"]
+consumers = ["cfg_gated", "propagated", "required_features"]
 note = "Widest build-composition switch in the workspace."
 
 [[feature]]

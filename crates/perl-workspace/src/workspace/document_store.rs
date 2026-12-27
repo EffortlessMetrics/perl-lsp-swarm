@@ -125,6 +125,19 @@ impl DocumentStore {
         }
     }
 
+    /// Forget the version of the editing session that just ended, keeping the text.
+    ///
+    /// The next session counts from the start again. Its first edits would
+    /// otherwise look older than the text kept from the previous session.
+    pub fn end_session(&self, uri: &str) {
+        let key = Self::uri_key(uri);
+        if let Ok(mut docs) = self.documents.write()
+            && let Some(doc) = docs.get_mut(&key)
+        {
+            doc.version = 0;
+        }
+    }
+
     /// Close a document
     pub fn close(&self, uri: &str) -> bool {
         let key = Self::uri_key(uri);
@@ -336,6 +349,21 @@ mod tests {
         let doc = must_some(store.get(&uri));
         assert_eq!(doc.version, 1);
         assert_eq!(doc.text(), "refresh");
+    }
+
+    #[test]
+    fn a_new_session_may_start_counting_from_the_beginning() {
+        let store = DocumentStore::new();
+        let uri = "file:///reopened.pl".to_string();
+        store.open(uri.clone(), 9, "saved".to_string());
+
+        store.end_session(&uri);
+        assert_eq!(must_some(store.get(&uri)).text(), "saved");
+        assert_eq!(
+            store.accept_candidate(uri.clone(), 1, "edited".to_string(), true),
+            DocumentCommitResult::Accepted
+        );
+        assert_eq!(must_some(store.get(&uri)).text(), "edited");
     }
 
     #[test]

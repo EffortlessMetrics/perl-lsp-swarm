@@ -39,6 +39,11 @@ depends on the provider's semantics:
 | document-symbols | mostly local | **LocalOnly** — prove it needs the index before adding a wait; default to local-only |
 | workspace/symbol, inline-completion (module path) | precedent | already have the wait — confirm contract + regression-lock |
 
+Hover and definition don't wait when the open file already settles the answer:
+hover has more to show than the bare name, or every definition is in that file.
+A definition still waits when the only answer is the surrounding sub, or when the
+name may belong to another package (`Other::name`, `$object->name`).
+
 This matrix is authoritative. Deviation requires a comment explaining why the
 provider's policy differs from its timing class.
 

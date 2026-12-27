@@ -170,6 +170,15 @@ class SelectionTests(unittest.TestCase):
         ):
             self.assertFalse(selector.requires_vim([path]))
 
+    def test_parser_source_selects_the_lint_its_occupancy_suite_used_to_nest(self):
+        rows = {r["id"]: r for r in self.selected("crates/perl-parser/src/lib.rs")["obligations"]}
+        argv = rows["lint:collapsible-if"]["argv"]
+        self.assertIn("--all-targets", argv)
+        self.assertEqual(argv[-2:], ["-D", "clippy::collapsible_if"])
+        self.assertNotIn("lint:collapsible-if", {
+            r["id"] for r in self.selected("crates/perl-dap/src/lib.rs")["obligations"]
+        })
+
     def test_rename_delete_and_mixed_helper_widen_the_same_package(self):
         exact = "crates/perl-dap/tests/eval_ref_cache_miss_resume_tests.rs"
         direct = self.selected(exact)
@@ -252,6 +261,7 @@ class SelectionTests(unittest.TestCase):
 
     def test_gated_lsp_suites_have_runnable_feature_contexts(self):
         required = {
+            "answers_during_first_scan": ("expose_lsp_test_api", "workspace"),
             "error_recovery_analysis_tests": ("expose_lsp_test_api",),
             "execute_command_mutation_hardening_public_api_tests": ("legacy-runner",),
             "test_api_protocol_product_exclusion_tests": ("expose_lsp_test_api",),

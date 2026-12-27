@@ -1,4 +1,5 @@
 import * as assert from 'assert';
+import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as vscode from 'vscode';
@@ -15,6 +16,12 @@ import {
   type ArtifactObservation,
 } from '../installedArtifactObservation';
 import { describeWorkspaceTopology } from '../../workspaceTopology';
+import {
+  MultiRootDefinitionObservation,
+  type DefinitionProbe,
+} from '../multiRootDefinitionObservation';
+import multiRootFixture from '../fixtures/multiRootDefinitions.json';
+import type { ActiveDocumentReadinessSnapshot } from '../../activeDocumentReadiness';
 
 interface MomentResult {
   classification: 'cold' | 'warm' | 'post_restart';
@@ -446,6 +453,18 @@ suite('First-hour VS Code receipt', function () {
       remoteName: vscode.env.remoteName,
     });
     const expectedMode = process.env.PERL_LSP_EXPECTED_WORKSPACE_MODE?.trim();
+    const multiRootRunId = process.env.PERL_LSP_MULTI_ROOT_DEFINITION_OBSERVER?.trim() ?? '';
+    const multiRootRequired = expectedMode === 'multi-root' || multiRootRunId !== '';
+    let multiRootObserver: MultiRootDefinitionObservation | undefined;
+    const multiRootReceipt = (): Record<string, unknown> => ({
+      run_id: multiRootRunId,
+      symbol: multiRootFixture.symbol,
+      ...(multiRootObserver?.receipt() ?? {
+        status: multiRootRequired ? 'not_proven' : 'not_applicable',
+        observations: [],
+        per_uri_parser_replay: 'not_proven',
+      }),
+    });
     if (expectedMode) {
       assert.equal(topology.mode, expectedMode, 'workspace smoke mode should match its claim');
     }
@@ -518,6 +537,7 @@ suite('First-hour VS Code receipt', function () {
       writeFirstHourReceipt({
         ...baseReceipt,
         outcome: 'activation_timeout',
+        multi_root_definitions: multiRootReceipt(),
         startup: {
           extension_activation_status: 'timeout',
           extension_activation_ms: Math.round(monotonicNow() - activationStart),
@@ -542,6 +562,7 @@ suite('First-hour VS Code receipt', function () {
       | {
           getLanguageClientStartupMetrics?: () => Record<string, unknown>;
           getFeatureActivationMetrics?: () => Record<string, unknown>;
+          getActiveDocumentReadiness?: () => ActiveDocumentReadinessSnapshot;
           markLanguageClientStartupMilestone?: (milestone: string) => void;
           waitForActiveDocumentReady?: (uri: string, timeoutMs?: number) => Promise<void>;
           stop?: () => Promise<void>;
@@ -708,7 +729,10 @@ suite('First-hour VS Code receipt', function () {
     }
 
     const probeDocument = await vscode.workspace.openTextDocument(probePath);
-    await vscode.window.showTextDocument(probeDocument);
+    await vscode.window.showTextDocument(
+      probeDocument,
+      multiRootRequired ? { preview: false } : {},
+    );
     const completionPosition = probeDocument.positionAt(
       probeText.indexOf('$object->') + '$object->'.length,
     );
@@ -732,6 +756,7 @@ suite('First-hour VS Code receipt', function () {
       writeFirstHourReceipt({
         ...baseReceipt,
         outcome: 'failed',
+        multi_root_definitions: multiRootReceipt(),
         startup: {
           extension_activation_status: 'ok',
           extension_activation_ms: activationMs,
@@ -766,6 +791,112 @@ suite('First-hour VS Code receipt', function () {
       if (inputServer) requireSameBytes(inputServer, installed);
       return installed;
     };
+    if (multiRootRequired) {
+      try {
+        assert.ok(
+          currentSourceSmoke,
+          'two-root definitions require the installed first-hour restart route',
+        );
+        assert.ok(multiRootRunId, 'two-root definitions require an invocation-owned observer ID');
+        assert.equal(topology.mode, 'multi-root');
+        assert.equal(topology.trust, 'trusted');
+        assert.equal(topology.folder_count, 2);
+        assert.equal(typeof extensionApi?.getActiveDocumentReadiness, 'function');
+        assert.equal(typeof extensionApi?.waitForActiveDocumentReady, 'function');
+        const hash = (bytes: string | Buffer): string =>
+          crypto.createHash('sha256').update(bytes).digest('hex');
+        const documents: vscode.TextDocument[] = [];
+        const probes: DefinitionProbe[] = [];
+        for (const root of multiRootFixture.roots) {
+          const folder = vscode.workspace.workspaceFolders?.find(
+            (item) => path.basename(item.uri.fsPath) === root.owner,
+          );
+          assert.ok(folder, `missing observer root ${root.owner}`);
+          assert.equal(folder.uri.scheme, 'file');
+          const caller = vscode.Uri.joinPath(folder.uri, multiRootFixture.caller_file);
+          const module = vscode.Uri.joinPath(
+            folder.uri,
+            root.include_path,
+            multiRootFixture.module_file,
+          );
+          const settings = vscode.Uri.joinPath(folder.uri, '.vscode', 'settings.json');
+          const document = await vscode.workspace.openTextDocument(caller);
+          // A preview editor can replace and close the other root's caller.
+          await vscode.window.showTextDocument(document, { preview: false });
+          documents.push(document);
+          const expectedSettings = `${JSON.stringify({ 'perl-lsp.includePaths': [root.include_path] }, null, 2)}\n`;
+          probes.push({
+            owner: root.owner,
+            expected: {
+              uri: module.toString(),
+              declaration_range: root.declaration_range,
+              selection_range: root.selection_range,
+            },
+            context: {
+              caller_uri: caller.toString(),
+              owner_uri: folder.uri.toString(),
+              include_paths: [root.include_path],
+              settings_sha256: hash(expectedSettings),
+              caller_sha256: hash(multiRootFixture.caller_text),
+              module_sha256: hash(root.module_text),
+            },
+            inspect: () => {
+              assert.equal(
+                document.getText(),
+                fs.readFileSync(caller.fsPath, 'utf8'),
+                'caller buffer and saved fixture must agree',
+              );
+              return {
+                caller_uri: document.uri.toString(),
+                owner_uri: vscode.workspace.getWorkspaceFolder(document.uri)?.uri.toString() ?? '',
+                include_paths:
+                  vscode.workspace
+                    .getConfiguration('perl-lsp', document.uri)
+                    .get<string[]>('includePaths') ?? [],
+                settings_sha256: hash(fs.readFileSync(settings.fsPath)),
+                caller_sha256: hash(document.getText()),
+                module_sha256: hash(fs.readFileSync(module.fsPath)),
+                caller_open:
+                  documents.length === 2 &&
+                  documents.every(
+                    (item) => !item.isClosed && vscode.workspace.textDocuments.includes(item),
+                  ),
+              };
+            },
+            waitUntilReady: () =>
+              withTimeout(
+                `${root.owner} definition readiness`,
+                extensionApi!.waitForActiveDocumentReady!(caller.toString(), 30_000),
+                30_000,
+              ),
+            request: () =>
+              withTimeout(
+                `${root.owner} exact marker definition`,
+                vscode.commands.executeCommand(
+                  'vscode.executeDefinitionProvider',
+                  caller,
+                  new vscode.Position(
+                    multiRootFixture.caller_position.line,
+                    multiRootFixture.caller_position.character,
+                  ),
+                ),
+                10_000,
+              ),
+          });
+        }
+        multiRootObserver = new MultiRootDefinitionObservation(
+          probes,
+          () => extensionApi!.getActiveDocumentReadiness!().generation,
+        );
+      } catch (error: unknown) {
+        writeFailureReceipt(
+          'multi_root_definition_setup',
+          { message: error instanceof Error ? error.message : String(error) },
+          {},
+        );
+        throw error;
+      }
+    }
     if (currentSourceSmoke) {
       try {
         assert.equal(typeof extensionApi?.waitForActiveDocumentReady, 'function');
@@ -837,6 +968,19 @@ suite('First-hour VS Code receipt', function () {
     };
     if (currentSourceSmoke) {
       assertSuccessfulStartupMetrics(initialLanguageClientMetrics, 'initial startup');
+    }
+
+    if (multiRootObserver) {
+      try {
+        await multiRootObserver.collect('before_restart');
+      } catch (error: unknown) {
+        writeFailureReceipt(
+          'multi_root_definitions_before_restart',
+          { message: error instanceof Error ? error.message : String(error) },
+          { immediate },
+        );
+        throw error;
+      }
     }
 
     let lifecycle: Record<string, unknown> | undefined;
@@ -940,6 +1084,19 @@ suite('First-hour VS Code receipt', function () {
         `current-source smoke requires a successful completion after restart; ${providerFailureMessage(restarted, 'completion')}`,
       );
       restartedMoment = restarted;
+
+      if (multiRootObserver) {
+        try {
+          await multiRootObserver.collect('after_restart');
+        } catch (error: unknown) {
+          writeFailureReceipt(
+            'multi_root_definitions_after_restart',
+            { message: error instanceof Error ? error.message : String(error) },
+            { immediate, after_restart: restarted },
+          );
+          throw error;
+        }
+      }
 
       const deactivateStart = monotonicNow();
       let shutdownMetrics: Record<string, unknown> | undefined;
@@ -1045,6 +1202,7 @@ suite('First-hour VS Code receipt', function () {
     const receipt = {
       ...baseReceipt,
       outcome: 'completed',
+      multi_root_definitions: multiRootReceipt(),
       installed_byte_identity: installedByteIdentity,
       startup: {
         extension_activation_status: 'ok',

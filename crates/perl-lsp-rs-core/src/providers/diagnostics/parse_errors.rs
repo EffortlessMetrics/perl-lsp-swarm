@@ -38,7 +38,8 @@ pub fn parse_error_code(error: &ParseError) -> DiagnosticCode {
 
 /// Derive the user-facing severity for a parser error.
 pub fn parse_error_severity(error: &ParseError) -> DiagnosticSeverity {
-    if !error.blocks_clean_parse() {
+    // This limits the analysis; it does not mean the Perl is wrong.
+    if !error.blocks_clean_parse() || matches!(error, ParseError::TreeDepthExceeded { .. }) {
         return DiagnosticSeverity::Warning;
     }
 
