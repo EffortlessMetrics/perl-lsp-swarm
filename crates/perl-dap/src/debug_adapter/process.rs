@@ -2519,9 +2519,10 @@ impl DebugAdapter {
                                                     | ResumeMode::RunToBreakpoint
                                                     | ResumeMode::Pause
                                             )
-                                            && !current_file.is_empty()
-                                            && current_line > 0
+                                            && has_authoritative_source_frame
                                         {
+                                            // A warning raised on a breakpoint's own line
+                                            // names that line too, but is not a hit.
                                             DebugAdapter::register_observed_engine_breakpoint_hit(
                                                 &breakpoints,
                                                 &current_file,
