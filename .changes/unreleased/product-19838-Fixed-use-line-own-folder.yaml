@@ -1,0 +1,13 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: >-
+  Go-to-definition on a `use` line, and other module lookups, now search the
+  calling file's own workspace folder before any other folder. A shadowed copy
+  open in an editor tab no longer replaces the copy Perl would load. Unsaved
+  new modules and modules that exist only in another folder are still found.
+time: 2026-12-25T00:10:00Z
+custom:
+  PR: "19950"
+  Slug: use-line-own-folder
+  Breaking: "no"
