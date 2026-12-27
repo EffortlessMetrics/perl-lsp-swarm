@@ -515,20 +515,7 @@ struct MacheteJsonCrate {
     ignored_used: Vec<String>,
 }
 
-/// Parse and classify cargo-machete's documented JSON result.
-///
-/// The current tool emits `{}` for a clean run and a `crates` array when it
-/// has results. `ignored_used` is accepted and deliberately does not create a
-/// finding: it is tool-native suppression metadata, not an unused dependency.
-/// The parser rejects every other top-level shape so an exit-0 diagnostic or
-/// future incompatible format cannot become `SUCCESS` with zero findings.
-pub fn classify_machete_output(
-    exit_code: Option<i32>,
-    stdout: &str,
-    native_ref: &str,
-    instrument_version: &str,
-    command_identity: &str,
-) -> Result<Vec<DependencyFinding>, String> {
+fn parse_machete_crates(stdout: &str) -> Result<Vec<MacheteJsonCrate>, String> {
     let value: serde_json::Value = serde_json::from_str(stdout)
         .map_err(|error| format!("cargo-machete JSON is malformed: {error}"))?;
     let object = value
@@ -550,9 +537,25 @@ pub fn classify_machete_output(
         return Err("cargo-machete JSON crates must be an array".to_string());
     }
 
-    let crates: Vec<MacheteJsonCrate> = serde_json::from_value(crates_value.clone())
-        .map_err(|error| format!("cargo-machete JSON crate entry is malformed: {error}"))?;
+    serde_json::from_value(crates_value.clone())
+        .map_err(|error| format!("cargo-machete JSON crate entry is malformed: {error}"))
+}
 
+/// Parse and classify cargo-machete's documented JSON result.
+///
+/// The current tool emits `{}` for a clean run and a `crates` array when it
+/// has results. `ignored_used` is accepted and deliberately does not create a
+/// finding: it is tool-native suppression metadata, not an unused dependency.
+/// The parser rejects every other top-level shape so an exit-0 diagnostic or
+/// future incompatible format cannot become `SUCCESS` with zero findings.
+pub fn classify_machete_output(
+    exit_code: Option<i32>,
+    stdout: &str,
+    native_ref: &str,
+    instrument_version: &str,
+    command_identity: &str,
+) -> Result<Vec<DependencyFinding>, String> {
+    let crates = parse_machete_crates(stdout)?;
     let mut findings = Vec::new();
     for crate_result in crates {
         if crate_result.package_name.trim().is_empty() {
@@ -953,6 +956,21 @@ mod tests {
         let findings = classify_documented_clean_json("{}");
 
         assert!(findings.is_empty(), "documented clean `{{}}` result must yield no findings");
+    }
+
+    #[test]
+    fn exit_one_requires_unused_dependencies_for_every_clean_shape() {
+        for stdout in [
+            "{}",
+            " { } ",
+            r#"{"crates":[]}"#,
+            r#"{"crates":[{"package_name":"fixture","manifest_path":"Cargo.toml",
+                "unused":[],"ignored_used":["suppressed"]}]}"#,
+        ] {
+            assert!(classify_documented_clean_json(stdout).is_empty());
+            let error = classify_closed(Some(1), stdout, "exit 1 requires an unused dependency");
+            assert_eq!(error, "cargo-machete exited 1 without unused dependencies");
+        }
     }
 
     #[test]
