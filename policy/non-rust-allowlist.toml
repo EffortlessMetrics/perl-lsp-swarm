@@ -6084,3 +6084,29 @@ reason = "Issue #16762 graph tests exercise actual workflow authority and gramma
 covered_by = ["python -m unittest discover -s scripts/ci -p test_release_private_producer.py", "python -m unittest discover -s scripts/ci -p test_release_prerequisite_graph.py"]
 created = "2026-09-29"
 review_after = "2026-12-29"
+
+[[allow]]
+id = "non-rust-8576-source-sandbox"
+path = "scripts/ci/release_source_sandbox.py"
+kind = "ci_tooling"
+language = "python"
+surface = "tooling"
+classification = "tooling"
+owner = "release-security"
+reason = "Issue #8576 container adapter runs the private producer's source closure with no network, credentials or writable source; no qualification authority."
+covered_by = ["python -m unittest discover -s scripts/ci -p test_release_source_sandbox.py"]
+created = "2026-12-25"
+review_after = "2027-03-25"
+
+[[allow]]
+id = "non-rust-8576-source-sandbox-tests"
+path = "scripts/ci/test_release_source_sandbox.py"
+kind = "ci_tooling"
+language = "python"
+surface = "tooling"
+classification = "tooling"
+owner = "release-security"
+reason = "Issue #8576 sandbox tests probe credential, network, write, process and Cargo-home containment with hostile fixture source."
+covered_by = ["python -m unittest discover -s scripts/ci -p test_release_source_sandbox.py"]
+created = "2026-12-25"
+review_after = "2027-03-25"
