@@ -1,7 +1,7 @@
 import subprocess,json,threading,time,os,re,glob,random,sys,queue
 class S:
     def __init__(s,bin,root,caps=None):
-        s.p=subprocess.Popen([bin,'--stdio'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(os.environ.get("ERR","/dev/null"),"ab"))
+        s.p=subprocess.Popen([bin,'--stdio'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=open(os.environ.get("ERR",os.devnull),"ab"))
         s.n=0;s.resp={};s.order=[];s.dups=0;s.cv=threading.Condition();s.pause=threading.Event();s.pause.set();s.eof=False;s.t={}
         threading.Thread(target=s.rd,daemon=True).start()
         s.call('initialize',{'processId':None,'rootUri':'file://'+root,'workspaceFolders':[{'uri':'file://'+root,'name':'p'}],'capabilities':caps or {'textDocument':{'diagnostic':{}}}})
