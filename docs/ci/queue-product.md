@@ -121,7 +121,8 @@ is proved by its own change. Delete the row once the root passes.
 
 The pull request template and the publish and review skills select
 `shift_left_publication_contract`. The Zed packet, its generators and other Zed
-scripts select `zed_source_authority`. So does the workflow that each one reads. Those tests read these files, but no
+scripts select `zed_source_authority`. So does the workflow that each one
+reads. Those tests read these files, but no
 Cargo dependency connects them.
 
 The first addition of the planner has no protected predecessor. Its CI-only
