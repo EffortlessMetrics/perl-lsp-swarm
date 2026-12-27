@@ -1701,6 +1701,116 @@ fn e2e_did_open_publishes_active_document_ready_after_index_commit()
     Ok(())
 }
 
+/// Second route to the ux_scenario_22 race (#3095): `initialized` starts the
+/// workspace scan, then sends the index-ready notification. If the scan thread
+/// has committed some files by then, "the index has symbols" must not mark it
+/// Ready while the scan is still claimed.
+#[cfg(feature = "workspace")]
+#[test]
+fn index_ready_notification_does_not_mark_index_ready_while_workspace_scan_is_claimed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = |claim_scan: bool| -> Result<LspServer, Box<dyn std::error::Error>> {
+        let (server, _output) = make_server_with_capture();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file:///scan_claimed_notification/".to_string(),
+            ),
+        );
+        if claim_scan {
+            server.test_simulate_indexing_start();
+        }
+        // Stands in for a file the scan thread has already committed.
+        server.did_open(json!({
+            "textDocument": {
+                "uri": "file:///scan_claimed_notification/Base.pm",
+                "languageId": "perl",
+                "version": 1,
+                "text": "package Base;\nsub shared { 1 }\n1;\n"
+            }
+        }))?;
+        Ok(server)
+    };
+    let is_ready = |server: &LspServer| {
+        server
+            .coordinator()
+            .is_some_and(|coordinator| matches!(coordinator.state(), IndexState::Ready { .. }))
+    };
+
+    // Control: with no scan claimed, an index that has symbols is Ready.
+    let unclaimed = setup(false)?;
+    unclaimed.send_index_ready_notification()?;
+    assert!(is_ready(&unclaimed), "an indexed workspace with no scan claimed must be Ready");
+
+    // A claimed scan owns the Ready transition.
+    let scanning = setup(true)?;
+    assert!(
+        scanning.coordinator().is_some_and(|c| c.index().symbol_count() > 0),
+        "the open file must reach the index"
+    );
+    scanning.send_index_ready_notification()?;
+    assert!(
+        !is_ready(&scanning),
+        "the index-ready notification must not mark the index Ready while a workspace scan is claimed"
+    );
+
+    scanning.test_simulate_indexing_complete();
+    assert!(is_ready(&scanning));
+    Ok(())
+}
+
+/// ux_scenario_22 race (#3095): `initialized` claims the workspace scan slot
+/// before the scan thread moves the coordinator out of `Building { Idle }`.
+/// A `didOpen` index commit landing in that gap must not mark a one-file
+/// index Ready, or references and imported-function signature help skip the
+/// readiness wait and answer from the open file alone.
+#[cfg(feature = "workspace")]
+#[test]
+fn did_open_does_not_mark_index_ready_while_workspace_scan_is_claimed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let open = |server: &LspServer| {
+        server.did_open(json!({
+            "textDocument": {
+                "uri": "file:///scan_claimed/Base.pm",
+                "languageId": "perl",
+                "version": 1,
+                "text": "package Base;\nsub shared { 1 }\n1;\n"
+            }
+        }))
+    };
+    let is_ready = |server: &LspServer| {
+        server
+            .coordinator()
+            .is_some_and(|coordinator| matches!(coordinator.state(), IndexState::Ready { .. }))
+    };
+
+    // Control: with no scan claimed (single-file mode, eager indexing off),
+    // the first opened file still makes the index Ready.
+    let single_file = LspServer::new();
+    assert!(!is_ready(&single_file), "a new server starts Building");
+    open(&single_file)?;
+    assert!(is_ready(&single_file), "first open file must still promote an unscanned index");
+
+    // A claimed scan owns the Ready transition.
+    let scanning = LspServer::new();
+    scanning.test_simulate_indexing_start();
+    open(&scanning)?;
+    assert!(
+        !is_ready(&scanning),
+        "didOpen must not mark the index Ready while a workspace scan is claimed"
+    );
+    assert!(
+        scanning
+            .coordinator()
+            .is_some_and(|c| !c.index().file_symbols("file:///scan_claimed/Base.pm").is_empty()),
+        "the open file must still reach the index"
+    );
+
+    // When the scan finishes, it makes the index Ready itself.
+    scanning.test_simulate_indexing_complete();
+    assert!(is_ready(&scanning));
+    Ok(())
+}
+
 /// didClose must clear diagnostics using the client-provided URI string.
 ///
 /// This preserves exact URI identity for clients that key diagnostics by
