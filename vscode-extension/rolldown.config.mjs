@@ -15,6 +15,7 @@ import { createHash } from 'node:crypto';
 import { builtinModules, createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { defineConfig, RolldownMagicString } from 'rolldown';
+import { thirdPartyNoticesPlugin } from './scripts/third-party-notices.js';
 
 // Node built-ins must never be bundled — Node resolves `require('fs')` etc.
 // natively at runtime. Cover both the bare form (`fs`) and the explicit
@@ -121,7 +122,8 @@ export default defineConfig({
     tsconfig: './tsconfig.json',
     platform: 'node',
     external,
-    plugins: [pinnedLanguageClientPatch],
+    // The notices plugin writes out/THIRD_PARTY_NOTICES.txt into the VSIX.
+    plugins: [pinnedLanguageClientPatch, thirdPartyNoticesPlugin()],
     output: {
         file: 'out/extension.js',
         format: 'cjs',
