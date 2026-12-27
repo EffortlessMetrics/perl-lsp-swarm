@@ -180,6 +180,26 @@ fn perl5db_prompt_len(text: &str) -> Option<usize> {
     Some(index + closes)
 }
 
+/// perl5db's location at the end of a record that begins with program output.
+///
+/// The program shares STDERR with the debugger, so text it wrote without a
+/// newline comes first on the line, as in `.main::(/tmp/a.pl:5):`. Accept only
+/// a package-qualified name with a complete `(FILE:LINE):`. The last one on the
+/// record is the debugger's, because it prints nothing but the source text
+/// after it. A name that directly follows a letter cannot be separated from it.
+fn location_after_partial_output(text: &str) -> Option<&str> {
+    let re = context_re()?;
+    text.rmatch_indices("::").find_map(|(separator, _)| {
+        let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+        let name = text[..separator].trim_end_matches(is_name).len();
+        let location = text[name..].trim_start_matches(|c: char| c.is_ascii_digit() || c == ':');
+        let caps = re.captures(location)?;
+        caps.name("file")?;
+        let line_end = caps.name("line")?.end();
+        location[line_end..].starts_with("):").then_some(location)
+    })
+}
+
 /// Strip only complete leading debugger prompts. Stored-breakpoint replay and
 /// silent breakpoint commands can put different numbers of prompts on one
 /// record. Never search past ordinary text for another prompt or marker.
@@ -1741,6 +1761,7 @@ impl DebugAdapter {
         let exception_break_on_die = self.exception_break_on_die.clone();
         let exception_break_on_warn = self.exception_break_on_warn.clone();
         let last_exception_message = self.last_exception_message.clone();
+        let resumed_at = self.resumed_at.clone();
         let tcp_session = self.tcp_session.clone();
         let attached_pid = self.attached_pid.clone();
         let termination_state = self.termination_state.clone();
@@ -2153,6 +2174,22 @@ impl DebugAdapter {
                             continue;
                         }
 
+                        // An accepted Pause has to be reported even when the program
+                        // has just written an unfinished line (#19878). Only then: at
+                        // any other time such a line stays ordinary output.
+                        let pause_expected = record_body.contains("::")
+                            && session.lock().is_ok_and(|guard| {
+                                guard.as_ref().is_some_and(|s| {
+                                    s.state == DebugState::Running
+                                        && s.last_resume_mode == ResumeMode::Pause
+                                })
+                            });
+                        let record_body = if pause_expected {
+                            location_after_partial_output(record_body).unwrap_or(record_body)
+                        } else {
+                            record_body
+                        };
+
                         // Enhanced context information parsing with multiple patterns
                         let mut context_updated = false;
                         let mut native_context_updated = false;
@@ -2346,7 +2383,12 @@ impl DebugAdapter {
                                         continue;
                                     }
                                     let was_running = matches!(s.state, DebugState::Running);
-                                    let current_frame_id = current_stopped_frame_id(s, was_running);
+                                    // Warnings from a running program are not
+                                    // suspensions and must not use up frame ids.
+                                    let may_suspend =
+                                        native_context_updated || exception_match || warning_match;
+                                    let current_frame_id =
+                                        current_stopped_frame_id(s, was_running && may_suspend);
                                     if !current_file.is_empty()
                                         && current_line > 0
                                         && (!s.entry_stop_pending || native_context_has_source)
@@ -2377,7 +2419,11 @@ impl DebugAdapter {
                                         s.stack_frame_arguments.clear();
                                     }
 
-                                    if was_running
+                                    // A breakpoint query marks the session stopped while
+                                    // it waits, and usually meets the startup location.
+                                    // Count the stop then too: Pause is refused until it
+                                    // has been seen (#19878).
+                                    if (was_running || native_context_has_source)
                                         && s.initial_stop_pending
                                         && matches!(s.last_resume_mode, ResumeMode::Unknown)
                                     {
@@ -2415,10 +2461,14 @@ impl DebugAdapter {
 
                                         let breakpoint_outcome = if matches!(
                                             resume_mode,
-                                            ResumeMode::Continue | ResumeMode::RunToBreakpoint
-                                        ) && !current_file.is_empty()
-                                            && current_line > 0
+                                            ResumeMode::Continue
+                                                | ResumeMode::RunToBreakpoint
+                                                | ResumeMode::Pause
+                                        )
+                                            && has_authoritative_source_frame
                                         {
+                                            // A warning raised on a breakpoint's own line
+                                            // names that line too, but is not a hit.
                                             DebugAdapter::register_observed_engine_breakpoint_hit(
                                                 &breakpoints,
                                                 &current_file,
@@ -2533,6 +2583,13 @@ impl DebugAdapter {
                                                 s.state = DebugState::Stopped;
                                                 s.reader_stop_epoch =
                                                     s.reader_stop_epoch.saturating_add(1);
+                                            } else if resume_mode == ResumeMode::Pause {
+                                                // The interrupt wins over a breakpoint
+                                                // that would only have logged.
+                                                stop_reason = "pause".to_string();
+                                                s.state = DebugState::Stopped;
+                                                s.reader_stop_epoch =
+                                                    s.reader_stop_epoch.saturating_add(1);
                                             } else {
                                                 if let Some(stdin) = s.process.stdin.as_mut() {
                                                     let _ = stdin.write_all(b"c\n");
@@ -2557,6 +2614,28 @@ impl DebugAdapter {
                                             s.state = DebugState::Running;
                                             // Keep RunToBreakpoint until we actually hit one.
                                             should_auto_continue = true;
+                                            if native_context_has_source {
+                                                // The startup stop is behind us, so an
+                                                // interrupt can be honoured from here on. The
+                                                // queued `c` is only read after this line.
+                                                *lock_or_recover(
+                                                    &resumed_at,
+                                                    "debug_adapter.resumed_at",
+                                                ) = Some(Instant::now());
+                                                s.reader_stop_epoch =
+                                                    s.reader_stop_epoch.saturating_add(1);
+                                            }
+                                        } else if !native_context_has_source {
+                                            // A program warning (`TEXT at FILE line N.`) looks
+                                            // like a location, but only perl5db's own context
+                                            // line means that the program has stopped.
+                                            s.state = DebugState::Running;
+                                            should_auto_continue = true;
+                                        } else if resume_mode == ResumeMode::Pause {
+                                            stop_reason = "pause".to_string();
+                                            s.state = DebugState::Stopped;
+                                            s.reader_stop_epoch =
+                                                s.reader_stop_epoch.saturating_add(1);
                                         } else {
                                             s.state = DebugState::Stopped;
                                             s.reader_stop_epoch =
@@ -2755,13 +2834,17 @@ impl DebugAdapter {
                                         }
                                     }
                                     if was_running
-                                        && matches!(s.last_resume_mode, ResumeMode::RunToBreakpoint)
+                                        && matches!(
+                                            s.last_resume_mode,
+                                            ResumeMode::RunToBreakpoint | ResumeMode::Pause
+                                        )
                                         && !s.entry_stop_pending
                                     {
                                         // RunToBreakpoint is already driving the debugger with
                                         // the original `c`.  Its implicit context is followed by
                                         // a prompt before the requested breakpoint; that prompt
-                                        // is not a new step stop and must not queue another
+                                        // is not a new step stop (nor a requested pause, whose
+                                        // own context line precedes its prompt) and must not queue another
                                         // resume command.  A real breakpoint context transitions
                                         // the session to Stopped in the context branch, so this
                                         // guard only covers the implicit prompt. A pending
@@ -3809,6 +3892,8 @@ impl DebugAdapter {
                 session.initial_stop_pending = false;
                 session.state = DebugState::Running;
                 session.last_resume_mode = ResumeMode::RunToBreakpoint;
+                *lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at") =
+                    Some(Instant::now());
                 let _ = stdin.write_all(b"c\n");
                 let _ = stdin.flush();
             }
@@ -3982,6 +4067,49 @@ impl DebugAdapter {
             tracing::warn!("send_interrupt_signal is unavailable on this test platform");
             false
         }
+    }
+
+    /// Repeat a Pause interrupt that perl5db may have dropped (#19878).
+    ///
+    /// perl5db clears its interrupt flag when it reads a command, so an
+    /// interrupt that overtakes a resume command still in its input is lost
+    /// although the signal was delivered. Nothing reports that the command was
+    /// read, so shortly after a resume the interrupt is sent again until the
+    /// program stops. At any other time one interrupt is enough, and more could
+    /// disturb a program that handles `INT` itself.
+    ///
+    /// The session lock is held for each check and signal. The adapter sends no
+    /// command until the reader has recorded the stop under the same lock, so
+    /// a repeated interrupt cannot cut one short.
+    #[cfg(unix)]
+    pub(super) fn repeat_interrupt_lost_to_resume(&self, pid: u32) {
+        const RESUME_WINDOW: Duration = Duration::from_secs(1);
+        const REPEAT_AFTER_MS: [u64; 4] = [50, 100, 200, 400];
+
+        let just_resumed = lock_or_recover(&self.resumed_at, "debug_adapter.resumed_at")
+            .is_some_and(|at| at.elapsed() < RESUME_WINDOW);
+        if !just_resumed {
+            return;
+        }
+        let session = self.session.clone();
+        thread::spawn(move || {
+            for delay in REPEAT_AFTER_MS {
+                thread::sleep(Duration::from_millis(delay));
+                let guard = lock_or_recover(&session, "debug_adapter.repeat_interrupt");
+                let still_running = guard.as_ref().is_some_and(|session| {
+                    session.process.id() == pid
+                        && session.state == DebugState::Running
+                        && session.last_resume_mode == ResumeMode::Pause
+                });
+                if !still_running {
+                    return;
+                }
+                let target = Pid::from_raw(Self::u32_to_i32_saturating(pid));
+                if signal::kill(target, Signal::SIGINT).is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Handle restart request
@@ -5538,6 +5666,37 @@ fi
             }
             Ok(_) => Err("invalid UTF-8 was accepted".into()),
             Err(error) => Err(format!("invalid UTF-8 returned wrong error: {error}")),
+        }
+    }
+
+    #[test]
+    fn location_after_partial_output_needs_a_complete_location() {
+        use super::location_after_partial_output;
+
+        for (partial, location) in [
+            (".", "main::(/tmp/a.pl:5):\t$n++;"),
+            ("....", "main::(/tmp/a.pl:5):"),
+            ("50", "main::(/tmp/a.pl:5):"),
+            ("\u{e9} DB<3> .", "main::(C:\\a b (1)\\a.pl:5):\tFoo::bar($n);"),
+            ("Foo::bar(1) ", "main::(/tmp/a.pl:5):"),
+            ("- ", "Foo::Bar::run(lib/Foo.pm:12):\treturn 1;"),
+            (".", "main::CODE(0x55db9ddf9ac0)(/tmp/a.pl:5):"),
+            (".", "main::__ANON__[/tmp/a.pl:4](/tmp/a.pl:5):"),
+            (".", "main::((eval 5)[/tmp/a.pl:3]:1):\t1"),
+        ] {
+            let record = format!("{partial}{location}");
+            assert_eq!(location_after_partial_output(&record), Some(location), "{record}");
+        }
+        for record in [
+            ".",
+            ". at /tmp/a.pl line 5.",
+            ".(/tmp/a.pl:5):",
+            ".main::(/tmp/a.pl:5)",
+            ".main::(/tmp/a.pl):",
+            ".main::(/tmp/a.pl:5): said",
+            ".main::__ANON__",
+        ] {
+            assert_eq!(location_after_partial_output(record), None, "{record}");
         }
     }
 
