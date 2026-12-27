@@ -136,7 +136,14 @@ fn setup_test_file(server: &LspServer, uri: &str, content: &str) {
 const CANCEL_PROBE_ATTEMPTS: usize = 5;
 
 /// Read budget for one cancellation probe response.
-const CANCEL_PROBE_READ: Duration = Duration::from_secs(2);
+///
+/// The -32800 answer is only sent once the large document the probe opens first
+/// has been processed, so this has to cover that open in an unoptimized server on
+/// a busy machine. A budget shorter than one open can fail a server that cancels
+/// correctly: every retry queues another open behind the unfinished one. A server
+/// that ignores the cancellation still answers with a result, so it fails without
+/// using up this time.
+const CANCEL_PROBE_READ: Duration = Duration::from_secs(10);
 
 /// Send `method` as a request and immediately cancel it, then return the
 /// server's RequestCancelled (-32800) response for that id.
@@ -208,7 +215,8 @@ fn probe_pending_request_cancellation(
     params: Value,
     cancel_context: Value,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    // About 260 kB, which takes the server around 100 ms to open.
+    // About 260 kB, so that opening it outlasts reading the two messages behind
+    // it. CANCEL_PROBE_READ has to leave room for this open.
     let held_open_text = (0..5000)
         .map(|n| format!("sub s{n} {{ my ($self, $x) = @_; return $x + {n} }}\n"))
         .collect::<String>();
