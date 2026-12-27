@@ -193,6 +193,23 @@ fn debugger_prompt_suffix(text: &str) -> Option<&str> {
     Some(rest)
 }
 
+/// Framed captures also support a quoted marker, so compare without the quotes.
+fn unquoted_marker(body: &str) -> &str {
+    body.strip_prefix('"').and_then(|tail| tail.strip_suffix('"')).unwrap_or(body)
+}
+
+/// Bodies that follow a complete debugger prompt later in the record. A forked
+/// debuggee shares this stream and can leave a partial line before the prompt.
+/// The text ahead of the prompt is program output, so a body is only a
+/// candidate: accept nothing but an exact registered marker or a complete
+/// native location.
+fn interrupted_prompt_bodies(text: &str) -> impl Iterator<Item = &str> {
+    text.match_indices(" DB<").filter_map(|(index, _)| {
+        let prompt = &text[index..];
+        perl5db_prompt_len(prompt).map(|len| prompt[len..].trim_ascii())
+    })
+}
+
 fn is_strict_prompt_candidate(bytes: &[u8]) -> bool {
     // Prompt records are tiny; bounding this inspection keeps a long source
     // line from repeatedly decoding and scanning its full prefix.
@@ -2014,17 +2031,45 @@ impl DebugAdapter {
                         // arrive after the waiter has timed out; neither may rewrite the
                         // live stop cache.  The prompt immediately following a completed
                         // frame is part of that control exchange as well.
-                        // Framed captures also support a quoted marker. The joined
-                        // native stop requires the bare marker Perl actually printed.
-                        let marker = record_body
-                            .strip_prefix('"')
-                            .and_then(|tail| tail.strip_suffix('"'))
-                            .unwrap_or(record_body);
-                        let mut joined_entry_prompt = false;
-                        if let Some(end) =
-                            operation_broker.take_reader_frame(marker, broker_session_generation)
+                        // The joined native stop requires the bare marker Perl actually
+                        // printed, not the quoted form a capture also accepts.
+                        let marker = unquoted_marker(record_body);
+                        // A pending entry keeps the leading-prompt rules above: partial
+                        // output can neither authorize it nor swallow its prompt. After
+                        // that, a marker may open its drain in any state, but only a
+                        // resumed debugger prints a location that is a new stop.
+                        // `None` leaves the record as ordinary output.
+                        let interrupted_while_resumed = if framed_reader_marker.is_none()
+                            && interrupted_prompt_bodies(trimmed).next().is_some()
                         {
-                            joined_entry_prompt = native_prefix && prompt_suffix == Some(marker);
+                            session.lock().ok().and_then(|guard| {
+                                guard.as_ref().filter(|s| !s.entry_stop_pending).map(|s| {
+                                    matches!(s.state, DebugState::Running)
+                                        && !matches!(s.last_resume_mode, ResumeMode::Unknown)
+                                })
+                            })
+                        } else {
+                            None
+                        };
+                        let mut joined_entry_prompt = false;
+                        let leading_end =
+                            operation_broker.take_reader_frame(marker, broker_session_generation);
+                        let leading_begin = leading_end.is_some();
+                        if let Some(end) = leading_end.or_else(|| {
+                            interrupted_while_resumed?;
+                            interrupted_prompt_bodies(trimmed).find_map(|body| {
+                                operation_broker.take_reader_frame(
+                                    unquoted_marker(body),
+                                    broker_session_generation,
+                                )
+                            })
+                        }) {
+                            joined_entry_prompt =
+                                leading_begin && native_prefix && prompt_suffix == Some(marker);
+                            if !leading_begin {
+                                // This record held the prompt the last location expected.
+                                native_context_pending_prompt = false;
+                            }
                             prompt_has_native_context = joined_entry_prompt;
                             framed_reader_marker = Some((end, super::RECENT_OUTPUT_MAX_LINES));
                             suppress_prompt_after_frame = false;
@@ -2119,7 +2164,12 @@ impl DebugAdapter {
 
                         // Try main context pattern
                         if let Some(re) = context_re()
-                            && let Some(caps) = re.captures(record_body)
+                            && let Some(caps) = re.captures(record_body).or_else(|| {
+                                interrupted_while_resumed.filter(|resumed| *resumed)?;
+                                interrupted_prompt_bodies(trimmed)
+                                    .filter_map(|body| re.captures(body))
+                                    .find(|caps| caps.name("file").is_some())
+                            })
                         {
                             native_context_updated = true;
                             if let Some(func) = caps.name("func") {
@@ -4157,8 +4207,9 @@ mod tests {
     use super::{
         BufReader, DebugAdapter, DebugState, current_stopped_frame_id, debugger_prompt_suffix,
         detect_perl_info, emit_terminated_event, format_perl_spawn_error, has_probe_success_marker,
-        is_strict_prompt_candidate, is_valid_perl_interpreter, lock_or_recover,
-        read_debugger_record, reserve_terminated_event, terminated_delivery_is_current,
+        interrupted_prompt_bodies, is_strict_prompt_candidate, is_valid_perl_interpreter,
+        lock_or_recover, read_debugger_record, reserve_terminated_event,
+        terminated_delivery_is_current,
     };
     use super::{DapMessage, Duration, Instant, PathBuf, Stdio, Value, json, thread};
     use crate::reload::RuntimeModuleGenerationClock;
@@ -5285,6 +5336,30 @@ fi
             "DB<1> DB<2> DAP_BEGIN_8",
         ] {
             assert_ne!(debugger_prompt_suffix(other), Some(begin), "{other}");
+        }
+    }
+
+    #[test]
+    fn interrupted_prompt_bodies_require_a_complete_separated_prompt() {
+        let body = "DAP_BEGIN_7";
+        for record in [
+            ".  DB<2> DAP_BEGIN_7",
+            "DB<1> .  DB<2> DAP_BEGIN_7",
+            "text DB<x>  DB<2>   DB<3> DAP_BEGIN_7",
+            "\u{e9}[4] DB<<2>> DAP_BEGIN_7",
+        ] {
+            assert!(interrupted_prompt_bodies(record).any(|found| found == body), "{record}");
+        }
+        for record in [
+            ". DAP_BEGIN_7",
+            ".xDB<2> DAP_BEGIN_7",
+            ".  DB<> DAP_BEGIN_7",
+            ".  DB<<2> DAP_BEGIN_7",
+            ".  DB<2 DAP_BEGIN_7",
+            ".  DB<2> response: DAP_BEGIN_7",
+            ".  DB<2> DAP_BEGIN_7 suffix",
+        ] {
+            assert!(!interrupted_prompt_bodies(record).any(|found| found == body), "{record}");
         }
     }
 
