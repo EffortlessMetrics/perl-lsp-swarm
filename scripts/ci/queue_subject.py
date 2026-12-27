@@ -61,6 +61,10 @@ class Unavailable(Exception):
     """A required read failed before we could determine the subject."""
 
 
+class QuotaExhausted(Unavailable):
+    """GitHub's response headers report no remaining requests until a reset."""
+
+
 def require(ok, message):
     if not ok:
         raise Refused(message)
@@ -88,6 +92,16 @@ def git(*args):
     ).stdout.strip()
 
 
+def quota_message(headers):
+    """Name only the quota and reset time, and only in their documented forms."""
+    resource, reset = (headers.get(f"x-ratelimit-{key}", "") for key in ("resource", "reset"))
+    name = "REST" if resource == "core" else resource if re.fullmatch("[a-z_]{1,40}", resource) else "API"
+    until = "an unreported reset time"
+    if re.fullmatch("[0-9]{1,11}", reset):
+        until = datetime.datetime.fromtimestamp(int(reset), datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return f"{name} quota exhausted until {until}"
+
+
 def read_once(args):
     """Return (value, None, None) or (None, safe reason, retry delay or None)."""
     try:
@@ -113,15 +127,21 @@ def read_once(args):
         request_id = "unknown"
     reason = f"HTTP {status}, request {request_id}"
     if result.returncode == 0:
+        if 'rel="next"' in headers.get("link", ""):
+            return None, f"{reason}, more pages than one read covers", None
         try:
             return json.loads(body), None, None
         except ValueError:
             return None, f"{reason}, malformed JSON", None
+    # GraphQL reports exhaustion as an error inside a 200 response.
+    refused = status in {403, 429} or (status == 200 and args[0] == "graphql")
+    if refused and headers.get("x-ratelimit-remaining") == "0":
+        raise QuotaExhausted(f"{quota_message(headers)} ({reason})")
     if status not in {403, 429} and not 500 <= status < 600:
         return None, reason, None
     after = headers.get("retry-after")
     if after is None:
-        # A 403 without Retry-After can be a definite denial or exhausted quota.
+        # Without Retry-After, a 403 can be a definite denial.
         return None, reason, 1 if status >= 500 else None
     return None, reason, int(after) if re.fullmatch("[0-9]{1,4}", after) else None
 
