@@ -721,6 +721,13 @@ mod tests {
     }
 
     #[test]
+    fn one_warning_category_still_offers_use_warnings() {
+        let source = "use strict;\nuse warnings 'uninitialized';\nprint 'hello';";
+        let actions = find_missing_strict_warnings(source, &parse(source));
+        assert!(actions.iter().any(|a| a.title.contains("use warnings")), "{actions:?}");
+    }
+
+    #[test]
     fn test_moose_implies_strict() {
         let source = "use Moose;\nprint 'hello';";
         let actions = find_missing_strict_warnings(source, &parse(source));

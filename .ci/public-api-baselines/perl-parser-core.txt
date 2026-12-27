@@ -2949,6 +2949,7 @@ pub perl_parser_core::hir::PragmaStateFact::anchor_id: perl_semantic_facts::Anch
 pub perl_parser_core::hir::PragmaStateFact::confidence: perl_parser_core::hir::CompileConfidence
 pub perl_parser_core::hir::PragmaStateFact::directive_item: core::option::Option<perl_parser_core::hir::HirId>
 pub perl_parser_core::hir::PragmaStateFact::disabled_warning_categories: alloc::vec::Vec<alloc::string::String>
+pub perl_parser_core::hir::PragmaStateFact::enabled_warning_categories: alloc::vec::Vec<alloc::string::String>
 pub perl_parser_core::hir::PragmaStateFact::features: alloc::vec::Vec<alloc::string::String>
 pub perl_parser_core::hir::PragmaStateFact::package_context: core::option::Option<alloc::string::String>
 pub perl_parser_core::hir::PragmaStateFact::provenance: perl_parser_core::hir::CompileProvenance

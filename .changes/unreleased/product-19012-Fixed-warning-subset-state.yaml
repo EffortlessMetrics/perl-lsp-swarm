@@ -1,0 +1,9 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: "`use warnings 'uninitialized'` is no longer treated as `use warnings`, so a file that enables only some categories is told that general warnings are off (PL101). `no warnings 'all'` now turns every category off, like a bare `no warnings`."
+time: 2026-12-25T01:20:00Z
+custom:
+  PR: "19012"
+  Slug: warning-subset-state
+  Breaking: "no"

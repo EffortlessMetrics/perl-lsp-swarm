@@ -357,6 +357,7 @@ pub(crate) fn enable_effective_version_semantics(state: &mut PragmaState, versio
     }
     if version_implies_warnings(version) {
         state.warnings = true;
+        state.enabled_warning_categories.clear();
     }
     // Populate the version-implied feature set.
     // Replace (not merge) so the highest `use vX.Y` wins if multiple appear.

@@ -31,6 +31,14 @@ fn assert_snapshot_matches_fact(
         "disabled_warning_categories at {}",
         fact.range.start
     );
+    for category in ["uninitialized", "deprecated"] {
+        assert_eq!(
+            fact.warning_active(category),
+            state.is_warning_active(category),
+            "{category} at {}",
+            fact.range.start
+        );
+    }
     assert_eq!(
         fact.features,
         state.features.iter().map(|name| (*name).to_string()).collect::<Vec<_>>(),
@@ -128,4 +136,15 @@ fn require_version_does_not_mutate_lexical_pragma_state_in_hir() {
         file.items.iter().any(|item| matches!(&item.kind, HirKind::RequireDecl(_))),
         "require VERSION must lower as a RequireDecl without applying lexical pragma deltas"
     );
+}
+
+#[test]
+fn hir_pragma_facts_agree_with_the_interpreter_on_warning_subsets() {
+    let source = "use warnings 'uninitialized';\nno warnings 'uninitialized';\nuse warnings;\n";
+    let (file, interpreter) = lower(source);
+    let environment = &file.compile_environment;
+    assert_interpreter_entries_projected_to_hir(environment, &interpreter);
+    let subset = must_some_with(environment.pragma_state_at(5), "a fact for the subset directive");
+    assert!(!subset.warnings && subset.warning_active("uninitialized"));
+    assert!(!subset.warning_active("deprecated"));
 }
