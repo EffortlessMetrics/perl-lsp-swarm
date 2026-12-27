@@ -172,8 +172,12 @@ impl LspServer {
             return (None, None, false);
         };
 
+        // Desynchronized text cannot place the position or its `use lib` scope.
+        let Some(text) = doc.text_for_user_answers() else {
+            return (None, None, true);
+        };
         let offset = position.map(|(line, character)| self.pos16_to_offset(doc, line, character));
-        (Some(doc.text_str().to_string()), offset, true)
+        (Some(text.to_string()), offset, true)
     }
 }
 
