@@ -1552,3 +1552,32 @@ fn native_formatter_does_not_break_inside_an_operator_chain() {
         "my $total = $self->alpha($one, $two) + $self->beta($x) + 1;\n"
     );
 }
+
+#[test]
+fn native_formatter_does_not_respace_a_file_test() {
+    for source in ["print OUT-e;\n", "print $fh-e;\n", "my $x = foo-e;\n"] {
+        let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+        assert_eq!(result.formatted, source);
+    }
+}
+
+#[test]
+fn native_formatter_formats_after_text_that_only_resembles_a_literal() {
+    for (source, expected) in [
+        ("print \"<<\", $x, \"\\n\";\n$y=1;\n", "print \"<<\", $x, \"\\n\";\n$y = 1;\n"),
+        ("$a = 'x <<EOT';\n$y=1;\n", "$a = 'x <<EOT';\n$y = 1;\n"),
+        (
+            "sub f {\n    $n = $x->size /2;\n    $y=1;\n}\n$z = '/';\n",
+            "sub f {\n    $n = $x->size / 2;\n    $y = 1;\n}\n$z = '/';\n",
+        ),
+    ] {
+        assert_eq!(format_to_fixed_point(source, &FormatConfig::default()), expected);
+    }
+}
+
+#[test]
+fn native_formatter_keeps_heredoc_text_opened_inside_a_string() {
+    let source = "my $t = \"@{[<<EOT]}\";\n$a=1;\nEOT\n";
+    let result = NativeFormatter::new().format_document(source, &FormatConfig::default());
+    assert_eq!(result.formatted, source);
+}

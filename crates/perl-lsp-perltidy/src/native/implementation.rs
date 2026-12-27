@@ -408,6 +408,9 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
 
     // Token-spanned literals (regex, qw, format bodies, ...).
     let mut after_bareword = None;
+    let mut after_arrow = false;
+    // Quoted text, in which `<<` opens nothing.
+    let mut quoted = Vec::new();
     let mut stream = perl_parser_core::TokenStream::new(source);
     loop {
         match stream.next() {
@@ -425,7 +428,19 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
                     let end_line = line_of(token.end() + length);
                     lines.extend(line_of(token.start()) + 1..=end_line);
                 }
-                after_bareword = is_bareword(&token).then_some(token.end());
+                // A method name takes no argument without parentheses, so a
+                // `/` after it divides.
+                after_bareword = (is_bareword(&token) && !after_arrow).then_some(token.end());
+                after_arrow = token.kind() == TokenKind::Arrow;
+                if matches!(
+                    token.kind(),
+                    TokenKind::String | TokenKind::QuoteSingle | TokenKind::QuoteDouble
+                ) && !token.text.starts_with("<<")
+                    // `"@{[<<EOT]}"` does open a heredoc.
+                    && !token.text.contains('{')
+                {
+                    quoted.push(token.start()..token.end());
+                }
                 if matches!(
                     token.kind(),
                     TokenKind::Regex
@@ -457,6 +472,7 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
     let mut in_format = false;
     let mut heredoc_queue: std::collections::VecDeque<(String, bool)> =
         std::collections::VecDeque::new();
+    let mut opened_heredoc = false;
     for (index, raw_line) in source.split_inclusive('\n').enumerate() {
         let (body, _) = split_line_ending(raw_line);
         let trimmed = body.trim_start();
@@ -504,7 +520,14 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
         // must not suppress formatting of later code. Real heredoc bodies
         // are also covered by HeredocBody tokens above.
         if !trimmed.starts_with('#') {
-            heredoc_queue.extend(heredoc_openers(body));
+            // Heredoc text can confuse the lexer about later quotes, so its
+            // strings are only trusted up to the first heredoc.
+            let is_quoted = |column: usize| {
+                let offset = line_starts[index] + column;
+                !opened_heredoc && quoted.iter().any(|range| range.contains(&offset))
+            };
+            heredoc_queue.extend(heredoc_openers(body, is_quoted));
+            opened_heredoc |= !heredoc_queue.is_empty();
         }
     }
     lines
@@ -514,13 +537,17 @@ pub(super) fn preserve_region_lines(source: &str) -> std::collections::HashSet<u
 /// `(terminator, indented)` pairs.
 ///
 /// A quoted terminator can hold any text, and none at all: `<<"--"`, `<<""`.
-/// Text that only looks like an opener is reported too, which preserves more
-/// lines than needed but never too few.
-fn heredoc_openers(line: &str) -> Vec<(String, bool)> {
+/// `is_quoted` tells whether a column lies in quoted text, where `<<` is not an
+/// opener. Other text that only looks like one is reported too, which preserves
+/// more lines than needed but never too few.
+fn heredoc_openers(line: &str, is_quoted: impl Fn(usize) -> bool) -> Vec<(String, bool)> {
     let mut openers = Vec::new();
     let mut rest = line;
     while let Some((_, after_marker)) = rest.split_once("<<") {
         rest = after_marker;
+        if is_quoted(line.len() - after_marker.len() - "<<".len()) {
+            continue;
+        }
         let after_space = after_marker.trim_start();
         let (indented, marker) = match after_space.strip_prefix('~') {
             Some(stripped) => (true, stripped.trim_start()),
@@ -2051,8 +2078,12 @@ fn operator_may_start_term(tokens: &[perl_parser_core::Token], index: usize) -> 
     if operator.kind() == TokenKind::Dot {
         return touches_operand && operand.kind() == TokenKind::Number;
     }
+    // `print OUT-e` prints the file test `-e` to `OUT`.
+    let is_file_test = operator.kind() == TokenKind::Minus
+        && is_bareword(operand)
+        && operand.text.chars().count() == 1;
     touches_operand
-        && tokens[index - 1].end() != operator.start()
+        && (is_file_test || tokens[index - 1].end() != operator.start())
         && simple_binary_operator_text(operator).is_some()
 }
 
@@ -3063,7 +3094,7 @@ fn is_pod_start(trimmed_line: &str) -> bool {
 }
 
 fn contains_likely_heredoc_start(line: &str) -> bool {
-    !heredoc_openers(line).is_empty()
+    !heredoc_openers(line, |_| false).is_empty()
 }
 
 fn is_format_declaration_start(trimmed_line: &str) -> bool {
