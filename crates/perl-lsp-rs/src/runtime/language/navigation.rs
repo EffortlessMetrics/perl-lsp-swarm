@@ -1144,30 +1144,31 @@ pub(super) fn workspace_document_text(
     })
 }
 
-/// Parent classes and composed roles that the file at `uri` declares for
-/// `package_name`.
+/// Parent classes and composed roles that the files at `uris` declare for
+/// `package_name`, taken together in the order Perl runs them.
 ///
 /// Roles are included so that `with 'Role'` methods resolve alongside
 /// `extends`/`use parent` methods. The caller's breadth-first search handles
 /// diamond and circular inheritance, and only approximates C3 order (#3482).
 #[cfg(feature = "workspace")]
-fn declared_parents_and_roles(
+fn declared_parents_and_roles<'a>(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
-    uri: &str,
+    uris: impl Iterator<Item = &'a str>,
     package_name: &str,
 ) -> Vec<String> {
-    let Some(text) = workspace_document_text(workspace_index, uri) else {
-        return Vec::new();
-    };
-    let Ok(ast) = Parser::new(&text).parse() else {
-        return Vec::new();
-    };
-    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
-        .class_models
+    let declarations: Vec<_> = uris
+        .filter_map(|uri| {
+            let text = workspace_document_text(workspace_index, uri)?;
+            let ast = Parser::new(&text).parse().ok()?;
+            Some(crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text).class_models)
+        })
+        .flatten()
+        .filter(|model| model.name == package_name)
+        .collect();
+    perl_semantic_analyzer::class_model::merge_reopened_class_models(&declarations)
         .into_iter()
-        .find(|model| model.name == package_name)
-        .map(|model| model.parents.iter().chain(model.roles.iter()).cloned().collect())
-        .unwrap_or_default()
+        .flat_map(|model| model.parents.into_iter().chain(model.roles))
+        .collect()
 }
 
 #[cfg(feature = "workspace")]
@@ -1195,13 +1196,16 @@ fn inherited_method_definition_location(
                                 .collect();
                             loaded.parent_sources(package_name, &uris)
                         }
-                        None => vec![0],
+                        None => vec![vec![0]],
                     };
                     sources
                         .into_iter()
-                        .filter_map(|index| package_locations.get(index))
-                        .map(|location| {
-                            declared_parents_and_roles(workspace_index, &location.uri, package_name)
+                        .map(|files| {
+                            let uris = files
+                                .iter()
+                                .filter_map(|index| package_locations.get(*index))
+                                .map(|location| location.uri.as_str());
+                            declared_parents_and_roles(workspace_index, uris, package_name)
                         })
                         .find(|related| !related.is_empty())
                         .unwrap_or_default()

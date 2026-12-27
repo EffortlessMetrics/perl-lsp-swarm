@@ -197,6 +197,10 @@ fn resolve_module_uri_for_folder(
                 let path = crate::runtime::source_path_from_uri(uri)?;
                 Some(std::fs::canonicalize(&path).unwrap_or(path))
             };
+            // The file can be open under both spellings, and then the resolved one stands.
+            if open_document_uris.contains(&uri) {
+                return ModuleUriResolution::Resolved(uri);
+            }
             let relative_path = perl_module::module_name_to_path(module_name);
             let resolved_path = has_open_match.then(|| real_path(&uri)).flatten();
             let open = open_document_uris.iter().find(|open| {
@@ -3314,6 +3318,42 @@ use Overlay::OpenDoc;
             ),
             ModuleUriResolution::Resolved(expected)
         );
+        Ok(())
+    }
+
+    /// A file open under both its real path and the project's symlink is answered
+    /// under the project's path, whichever tab is listed first (#19984).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_open_under_two_paths_keeps_the_projects_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        std::fs::create_dir_all(base.join("real/lib"))?;
+        std::fs::write(base.join("real/lib/Util.pm"), "package Util;\n1;\n")?;
+        std::os::unix::fs::symlink(base.join("real"), base.join("linked"))?;
+        let own = perl_uri::fs_path_to_uri(base.join("linked"))?;
+        let expected = perl_uri::fs_path_to_uri(base.join("linked/lib/Util.pm"))?;
+        let real = perl_uri::fs_path_to_uri(base.join("real/lib/Util.pm"))?;
+        let root = perl_module::IncRoot {
+            kind: perl_module::IncRootKind::WorkspaceRelative,
+            path: "lib".into(),
+            precedence: 0,
+            source: "test".to_string(),
+        };
+        for open in [[real.clone(), expected.clone()], [expected.clone(), real]] {
+            assert_eq!(
+                resolve_module_uri_for_folder(
+                    "Util",
+                    &own,
+                    &open,
+                    std::slice::from_ref(&own),
+                    std::slice::from_ref(&root),
+                    Duration::from_secs(5),
+                ),
+                ModuleUriResolution::Resolved(expected.clone())
+            );
+        }
         Ok(())
     }
 
