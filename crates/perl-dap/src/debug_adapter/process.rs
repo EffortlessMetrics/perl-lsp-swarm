@@ -27,11 +27,16 @@ use super::tcp_attach_forwarder::{TCP_ATTACH_EVENT_CAPACITY, spawn_tcp_attach_ev
 
 mod perl_info;
 mod perl_spawn;
+mod program_output;
 
 use super::variable_cache::VariableCache;
 use crate::reload::RuntimeModuleGenerationClock;
 use perl_info::detect_perl_info;
 use perl_spawn::{format_perl_spawn_error, is_valid_perl_interpreter};
+use program_output::{
+    LabelledStderr, OutputForwarder, OutputLabel, PROGRAM_END, RaisedException, StderrRecord,
+    StdoutProgress, forward_stdout,
+};
 
 fn emit_event_safe(
     sender: &EventSender,
@@ -95,6 +100,76 @@ fn read_debugger_record<R: Read>(
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     line.push_str(&text);
     Ok(length)
+}
+
+/// The stream carrying perl5db's control text.
+enum StderrReader {
+    Labelled(Box<LabelledStderr>),
+    /// Debugger and program text are mixed and every line counts as debugger text.
+    Unlabelled {
+        pipe: BufReader<Box<dyn Read + Send>>,
+        stdout: StdoutProgress,
+    },
+}
+
+impl StderrReader {
+    fn next_record(
+        &mut self,
+        line: &mut String,
+        allow_unterminated_prompt: bool,
+    ) -> std::io::Result<StderrRecord> {
+        match self {
+            Self::Labelled(stderr) => stderr.next_record(line, allow_unterminated_prompt),
+            Self::Unlabelled { pipe, stdout } => {
+                let length = read_debugger_record(pipe, line, allow_unterminated_prompt);
+                if matches!(length, Ok(0) | Err(_)) {
+                    stdout.wait_for_end();
+                }
+                length.map(
+                    |length| {
+                        if length == 0 { StderrRecord::End } else { StderrRecord::Debugger }
+                    },
+                )
+            }
+        }
+    }
+}
+
+/// Stop a running session at an exception. Returns the thread to report, or
+/// `None` when the session is not running past its first stop.
+fn stop_for_exception(
+    session: &mut DebugSession,
+    function: &str,
+    file: &str,
+    line: i32,
+) -> Option<i32> {
+    let before_first_resume =
+        session.initial_stop_pending && matches!(session.last_resume_mode, ResumeMode::Unknown);
+    if !matches!(session.state, DebugState::Running)
+        || session.entry_stop_pending
+        || before_first_resume
+    {
+        return None;
+    }
+    let name = std::path::Path::new(file)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(file)
+        .to_string();
+    session.stack_frames = vec![StackFrame {
+        id: current_stopped_frame_id(session, true),
+        name: if function.is_empty() { "main".to_string() } else { function.to_string() },
+        source: Source { name: Some(name), path: file.to_string(), source_reference: None },
+        line,
+        column: 1,
+        end_line: None,
+        end_column: None,
+    }];
+    session.stack_frame_arguments.clear();
+    session.state = DebugState::Stopped;
+    session.reader_stop_epoch = session.reader_stop_epoch.saturating_add(1);
+    session.last_resume_mode = ResumeMode::Unknown;
+    Some(session.thread_id)
 }
 
 /// Return the complete prompt padding already buffered after a strict prompt.
@@ -1182,6 +1257,18 @@ impl DebugAdapter {
         // with the capability probe so both run under launch parity.
         apply_windows_debugger_transport_env(&mut cmd);
 
+        // Label what the debugger prints, so it can be told apart from what the
+        // program prints. A user's own PERL5DB replaces the debugger start-up
+        // and wins; that session's stderr then cannot be told apart.
+        let output_label = if env_overrides.keys().any(|name| name.eq_ignore_ascii_case("PERL5DB"))
+        {
+            None
+        } else {
+            let label = OutputLabel::new()?;
+            cmd.env("PERL5DB", label.perl5db_env());
+            Some(label)
+        };
+
         // Perl debugger stops on the first line by default
         let _ = stop_on_entry; // currently unused
 
@@ -1278,7 +1365,7 @@ impl DebugAdapter {
                 self.apply_stored_function_breakpoints();
 
                 // Start output reader thread
-                self.start_output_reader(debuggee_cwd);
+                self.start_output_reader_with(debuggee_cwd, output_label, std::convert::identity);
 
                 // Replay source breakpoints admitted before launch after the
                 // reader is ready to capture each engine acknowledgement.
@@ -1722,14 +1809,18 @@ impl DebugAdapter {
         )
     }
 
-    /// Start thread to read debugger output with enhanced error recovery
+    /// Start the reader for a child whose debugger text carries no label.
+    #[cfg(test)]
     pub(super) fn start_output_reader(&self, debuggee_cwd: PathBuf) {
-        self.start_output_reader_with(debuggee_cwd, std::convert::identity);
+        self.start_output_reader_with(debuggee_cwd, None, std::convert::identity);
     }
 
+    /// Start the threads that read the child's stderr (debugger control and
+    /// program stderr) and stdout, with enhanced error recovery.
     fn start_output_reader_with(
         &self,
         debuggee_cwd: PathBuf,
+        label: Option<OutputLabel>,
         wrap: impl FnOnce(Box<dyn Read + Send>) -> Box<dyn Read + Send> + Send + 'static,
     ) {
         let session = self.session.clone();
@@ -1757,7 +1848,9 @@ impl DebugAdapter {
         thread::spawn(move || {
             // Perl's debugger prompt and evaluation output are emitted on stderr.
             // Prefer stderr as the control stream, with stdout as a fallback.
-            let control_stream: Option<Box<dyn Read + Send>> = {
+            // Take both streams at once, so that a replacement session cannot
+            // lose its stdout to this reader in between.
+            let streams = {
                 if let Ok(mut guard) = session.lock() {
                     guard.as_mut().and_then(|s| {
                         if operation_broker.current_session_generation()
@@ -1765,13 +1858,11 @@ impl DebugAdapter {
                         {
                             return None;
                         }
+                        let stdout = s.process.stdout.take();
                         if let Some(stderr) = s.process.stderr.take() {
-                            Some(Box::new(stderr) as Box<dyn Read + Send>)
+                            Some((Box::new(stderr) as Box<dyn Read + Send>, stdout))
                         } else {
-                            s.process
-                                .stdout
-                                .take()
-                                .map(|stdout| Box::new(stdout) as Box<dyn Read + Send>)
+                            stdout.map(|stdout| (Box::new(stdout) as Box<dyn Read + Send>, None))
                         }
                     })
                 } else {
@@ -1780,7 +1871,7 @@ impl DebugAdapter {
                 }
             };
 
-            let Some(control_stream) = control_stream else {
+            let Some((control_stream, program_stdout)) = streams else {
                 tracing::warn!(
                     "No debugger output stream available - output reader thread exiting"
                 );
@@ -1807,7 +1898,43 @@ impl DebugAdapter {
                 return;
             };
 
-            let mut reader = BufReader::new(wrap(control_stream));
+            let output_forwarder = |category| {
+                let operation_broker = operation_broker.clone();
+                OutputForwarder::new(
+                    sender.clone(),
+                    seq.clone(),
+                    category,
+                    Box::new(move || {
+                        operation_broker.current_session_generation() != broker_session_generation
+                    }),
+                )
+            };
+            let stdout_progress = StdoutProgress::default();
+            if let Some(program_stdout) = program_stdout {
+                let label = label.clone();
+                let forwarder = output_forwarder("stdout");
+                let progress = stdout_progress.clone();
+                thread::spawn(move || {
+                    forward_stdout(program_stdout, label.as_ref(), forwarder, &progress);
+                });
+            } else {
+                stdout_progress.finish();
+            }
+
+            let control_stream = wrap(control_stream);
+            let mut reader = match label.as_ref() {
+                Some(label) => StderrReader::Labelled(Box::new(LabelledStderr::new(
+                    control_stream,
+                    label,
+                    output_forwarder("stderr"),
+                    stdout_progress,
+                ))),
+                None => StderrReader::Unlabelled {
+                    pipe: BufReader::new(control_stream),
+                    stdout: stdout_progress,
+                },
+            };
+            let labelled = label.is_some();
             let mut line = String::new();
 
             let mut current_file = String::new();
@@ -1840,11 +1967,16 @@ impl DebugAdapter {
             let mut logpoint_drain: Option<LogpointDrain> = None;
             let mut framed_reader_marker: Option<(String, usize)> = None;
             let mut suppress_prompt_after_frame = false;
+            // A context line published a stop whose own prompt is still to come.
+            // The client may resume in between; that prompt is then old news, not
+            // a second stop.
+            let mut published_stop_awaits_prompt = false;
 
             loop {
                 line.clear();
-                match read_debugger_record(&mut reader, &mut line, native_context_pending_prompt) {
-                    Ok(0) => {
+                match reader.next_record(&mut line, native_context_pending_prompt) {
+                    Ok(StderrRecord::Abandoned) => break,
+                    Ok(StderrRecord::End) => {
                         tracing::debug!("Perl debugger process terminated");
                         // Settle every pending framed operation first (#8564):
                         // waiters must observe SessionGone, not spin to their
@@ -1879,11 +2011,59 @@ impl DebugAdapter {
                         );
                         break;
                     }
-                    Ok(_) => {
+                    Ok(StderrRecord::Debugger) => {
                         if operation_broker.current_session_generation()
                             != broker_session_generation
                         {
                             break;
+                        }
+                        if labelled && let Some(raised) = RaisedException::parse(&line) {
+                            let wanted = if raised.is_die {
+                                &exception_break_on_die
+                            } else {
+                                &exception_break_on_warn
+                            };
+                            if !*lock_or_recover(wanted, "exception_filter") {
+                                continue;
+                            }
+                            *lock_or_recover(&last_exception_message, "last_exception_message") =
+                                Some(raised.message);
+                            // Later prompts report this location.
+                            current_file = raised.file;
+                            current_line = raised.line;
+                            let stopped_thread = {
+                                let mut guard = lock_or_recover(&session, "exception_stop.session");
+                                guard
+                                    .as_mut()
+                                    .filter(|_| {
+                                        operation_broker.current_session_generation()
+                                            == broker_session_generation
+                                    })
+                                    .and_then(|s| {
+                                        stop_for_exception(
+                                            s,
+                                            &current_func,
+                                            &current_file,
+                                            current_line,
+                                        )
+                                    })
+                            };
+                            if let (Some(thread_id), Some(sender)) =
+                                (stopped_thread, sender.as_ref())
+                                && !emit_event_safe(
+                                    sender,
+                                    &seq,
+                                    "stopped",
+                                    Some(json!({
+                                        "reason": "exception",
+                                        "threadId": thread_id,
+                                        "allThreadsStopped": true
+                                    })),
+                                )
+                            {
+                                break;
+                            }
+                            continue;
                         }
                         // Strip only the transport delimiters here. A logpoint value
                         // may legitimately end in spaces or tabs, and `trim_end()`
@@ -1905,6 +2085,8 @@ impl DebugAdapter {
                         };
                         let prompt_suffix = debugger_prompt_suffix(&capture_text);
                         let trimmed = capture_text.trim_ascii();
+                        let ends_published_stop = prompt_suffix.is_some()
+                            && std::mem::take(&mut published_stop_awaits_prompt);
                         let single_prompt = prompt_suffix == Some("")
                             && perl5db_prompt_len(trimmed) == Some(trimmed.len());
                         let native_prefix = native_context_pending_prompt
@@ -2008,8 +2190,10 @@ impl DebugAdapter {
                             Self::append_recent_output_line_locked(&mut output, &text);
                         }
 
-                        // Send all output to client with error handling
-                        if let Some(ref sender) = sender
+                        // Without a label this may be the program's own text, so
+                        // send it. With one, it is known to be the debugger's.
+                        if !labelled
+                            && let Some(ref sender) = sender
                             && !emit_event_safe(
                                 sender,
                                 &seq,
@@ -2139,7 +2323,7 @@ impl DebugAdapter {
                         // real program end. Session state intentionally stays
                         // intact so cached frames remain answerable; process
                         // cleanup remains with disconnect/watchdog (#9081).
-                        if analysis_text.starts_with("Debugged program terminated") {
+                        if analysis_text.starts_with(PROGRAM_END) {
                             if let Some(ref sender) = sender {
                                 emit_terminated_event(
                                     sender,
@@ -2232,7 +2416,8 @@ impl DebugAdapter {
                         }
 
                         // Check for errors that might provide location info
-                        if !context_updated
+                        if !labelled
+                            && !context_updated
                             && let Some(re) = error_re()
                             && let Some(caps) = re.captures(&analysis_text)
                         {
@@ -2270,8 +2455,10 @@ impl DebugAdapter {
                         // suffix line; that warn/die ambiguity is inherent to the
                         // perl5db stream and stays with the residual #9081 warn
                         // claim. The suffix carries the authoritative die location,
-                        // so attribute file/line from it.
-                        if !context_updated
+                        // so attribute file/line from it. Labelled sessions see the
+                        // program's errors as a `RaisedException` instead.
+                        if !labelled
+                            && !context_updated
                             && let Some(re) = die_suffix_re()
                             && let Some(caps) = re.captures(&analysis_text)
                         {
@@ -2581,6 +2768,7 @@ impl DebugAdapter {
                             if should_auto_continue {
                                 continue;
                             }
+                            published_stop_awaits_prompt = should_emit_stopped;
 
                             if should_emit_stopped
                                 && let Some(ref sender) = sender
@@ -2626,6 +2814,9 @@ impl DebugAdapter {
                                         continue;
                                     }
                                     let was_running = matches!(s.state, DebugState::Running);
+                                    if ends_published_stop && was_running {
+                                        continue;
+                                    }
                                     let (prompt_file, prompt_func, prompt_line) = if s
                                         .entry_stop_pending
                                         && prompt_has_native_context
@@ -4769,6 +4960,79 @@ mod tests {
         if listing_outputs != 1 {
             return Err(format!("expected one preserved queued listing, got {listing_outputs}"));
         }
+        Ok(())
+    }
+
+    /// A context line publishes the stop before perl5db prints the prompt. A
+    /// client that continues in between must not see that prompt as a new stop.
+    #[cfg(unix)]
+    #[test]
+    fn prompt_of_an_already_continued_stop_is_not_a_second_stop() -> Result<(), String> {
+        use super::{DapMessage, DebugSession, ResumeMode, VariableCache, lock_or_recover};
+        use std::path::PathBuf;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc::sync_channel;
+        use std::time::Duration;
+
+        let (sender, receiver) = sync_channel(64);
+        let mut adapter = DebugAdapter::new();
+        adapter.set_event_sender(sender);
+        let child = Command::new("sh")
+            .args([
+                "-c",
+                "printf 'main::(/tmp/a.pl:2):\\n' >&2; IFS= read -r cmd; sleep 0.2; \
+                 printf '  DB<1> ' >&2; sleep 0.2; printf 'main::(/tmp/a.pl:4):\\n  DB<1> ' >&2",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| error.to_string())?;
+        *lock_or_recover(&adapter.session, "test.session") = Some(DebugSession {
+            process: child,
+            state: DebugState::Running,
+            stack_frames: Vec::new(),
+            stack_frame_arguments: HashMap::new(),
+            variable_cache: VariableCache::default(),
+            thread_id: 1,
+            debuggee_cwd: PathBuf::from("/tmp"),
+            last_resume_mode: ResumeMode::Next,
+            reader_stop_epoch: 0,
+            entry_stop_pending: false,
+            initial_stop_pending: false,
+            stopped_generation: 0,
+            module_generation: RuntimeModuleGenerationClock::new(),
+        });
+        adapter.start_output_reader(PathBuf::from("/tmp"));
+
+        // Every location line and stop, in the order the client sees them.
+        let mut seen = Vec::new();
+        loop {
+            let message = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| format!("{error} after {seen:?}"))?
+                .0;
+            let DapMessage::Event { event, body, .. } = message else { continue };
+            match event.as_str() {
+                "output" => {
+                    let text = body.as_ref().and_then(|body| body["output"].as_str());
+                    if let Some(at) = text.and_then(|text| text.split_once("a.pl:")) {
+                        seen.push(at.1.trim_end().to_string());
+                    }
+                }
+                "stopped" => {
+                    seen.push("stopped".to_string());
+                    if seen.len() == 2 {
+                        let reply =
+                            adapter.handle_continue(1, 1, Some(serde_json::json!({"threadId": 1})));
+                        assert!(matches!(reply, DapMessage::Response { success: true, .. }));
+                    }
+                }
+                "terminated" => break,
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["2):", "stopped", "4):", "stopped"]);
         Ok(())
     }
 
