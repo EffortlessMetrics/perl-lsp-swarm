@@ -65,32 +65,62 @@ impl LspServer {
     /// `file:///d:/...` for a file the client opened as `file:///D:/...`, and a
     /// client that compares URIs as strings treats them as different files
     /// (#20022). Every `uri` and `targetUri` string in `value` that names an
-    /// open document is replaced by the client's spelling; anything else is
-    /// left as it is.
+    /// open document is replaced by the client's spelling. One that names a
+    /// closed file inside a workspace folder takes that folder's spelling.
+    /// Anything else is left as it is.
     pub(crate) fn respell_open_document_uris(&self, value: &mut Value) {
+        // A file that is not open is spelled like the workspace folder the
+        // client sent, if it lies inside one: the index names a closed file
+        // by its key, and the key lowercases the drive letter too.
+        let mut folders: Vec<(String, String)> = self
+            .workspace_folder_uris()
+            .into_iter()
+            .filter_map(|folder| {
+                let client = format!("{}/", folder.trim_end_matches('/'));
+                let key = format!("{}/", self.normalize_uri_key(&folder).trim_end_matches('/'));
+                (key != client).then_some((key, client))
+            })
+            .collect();
+        // The innermost folder wins when folders nest.
+        folders.sort_by_key(|(key, _)| std::cmp::Reverse(key.len()));
+        self.respell_location_uris(value, &folders);
+    }
+
+    fn respell_location_uris(&self, value: &mut Value, folders: &[(String, String)]) {
         match value {
             Value::Object(fields) => {
                 for (name, field) in fields.iter_mut() {
                     match field {
                         Value::String(uri) if name == "uri" || name == "targetUri" => {
-                            if let Some(client_uri) =
-                                self.open_document_client_uri(&self.normalize_uri_key(uri))
+                            if let Some(client_uri) = self.client_spelling(uri, folders)
                                 && client_uri != *uri
                             {
                                 *uri = client_uri;
                             }
                         }
-                        _ => self.respell_open_document_uris(field),
+                        _ => self.respell_location_uris(field, folders),
                     }
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    self.respell_open_document_uris(item);
+                    self.respell_location_uris(item, folders);
                 }
             }
             _ => {}
         }
+    }
+
+    /// The client's spelling of `uri`: the one it opened the document with,
+    /// or else the spelling of the workspace folder that contains it.
+    fn client_spelling(&self, uri: &str, folders: &[(String, String)]) -> Option<String> {
+        let key = self.normalize_uri_key(uri);
+        if let Some(client_uri) = self.open_document_client_uri(&key) {
+            return Some(client_uri);
+        }
+        folders.iter().find_map(|(folder_key, folder_client)| {
+            key.strip_prefix(folder_key.as_str()).map(|rest| format!("{folder_client}{rest}"))
+        })
     }
 
     /// Get document by URI with normalization fallback

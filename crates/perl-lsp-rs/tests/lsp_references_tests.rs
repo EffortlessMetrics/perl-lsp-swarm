@@ -132,6 +132,54 @@ fn location_answers_keep_the_client_spelling_of_drive_letters() -> TestResult {
     Ok(())
 }
 
+/// A closed file is answered in the spelling of the workspace folder the
+/// client sent, not the server's key for it (#20022). On Windows the key
+/// lowercases the drive letter; on any platform it drops a `localhost`
+/// authority, which is what this test sends.
+#[test]
+fn closed_files_take_the_client_spelling_of_their_workspace_folder() -> TestResult {
+    let workspace = support::test_workspace::TempWorkspace::new()?;
+    workspace.write("lib/Lib.pm", "package Lib;\nsub foo { 1 }\n1;\n")?;
+    workspace.write("caller.pl", "use lib 'lib';\nuse Lib;\nLib::foo();\n")?;
+    let respell = |uri: String| uri.replacen("file:///", "file://localhost/", 1);
+    let root = respell(workspace.root_uri.clone());
+    let (lib, caller) = (respell(workspace.uri("lib/Lib.pm")), respell(workspace.uri("caller.pl")));
+
+    let mut harness = LspHarness::new_raw();
+    harness.request(
+        "initialize",
+        json!({"processId": null, "capabilities": {}, "rootUri": root,
+               "workspaceFolders": [{"uri": root, "name": "w"}]}),
+    )?;
+    harness.notify("initialized", json!({}));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !harness
+        .request("workspace/symbol", json!({"query": "foo"}))?
+        .to_string()
+        .contains("Lib.pm")
+    {
+        if std::time::Instant::now() > deadline {
+            return Err("the workspace was never indexed".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    harness.open_document(&lib, "package Lib;\nsub foo { 1 }\n1;\n")?;
+
+    let answer = harness
+        .request(
+            "textDocument/references",
+            json!({"textDocument": {"uri": lib}, "position": {"line": 1, "character": 5},
+                   "context": {"includeDeclaration": true}}),
+        )?
+        .to_string();
+    assert!(
+        answer.contains(&format!("\"{caller}\"")),
+        "closed caller.pl in the client spelling: {answer}"
+    );
+    assert!(!answer.contains("\"file:///"), "a location in the key spelling: {answer}");
+    Ok(())
+}
+
 /// Tests feature spec: navigation.rs#find-subroutine-references
 ///
 /// Validates that find-references on a subroutine returns definition and call sites.
