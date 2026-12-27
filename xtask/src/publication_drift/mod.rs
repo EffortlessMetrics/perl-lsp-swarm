@@ -19,7 +19,7 @@ use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use model::{Observation, Receipt, Verdict};
 use std::fs;
 use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 #[derive(Debug, Parser)]
@@ -48,8 +48,8 @@ pub fn run_with_paths(input: PathBuf, repo_root: PathBuf, out: PathBuf) -> Resul
     let observation = load_observation(&input)?;
     let authority_path =
         observation.manifest.as_ref().map(|manifest| repo_root.join(&manifest.path));
-    prepare_output_parent(&out)?;
     ensure_safe_output(&out, &input, authority_path.as_deref())?;
+    prepare_output_parent(&out)?;
 
     let authority = load_authority(&repo_root, observation.manifest.as_ref());
     let receipt = classify(observation, authority);
@@ -90,157 +90,10 @@ fn prepare_output_parent(path: &Path) -> Result<()> {
 }
 
 fn ensure_safe_output(out: &Path, input: &Path, authority: Option<&Path>) -> Result<()> {
-    let protected = [Some(input), authority];
-    let output_identity = resolved_candidate_path(out)?;
-
-    for source in protected.into_iter().flatten() {
-        let source_identity = resolved_candidate_path(source)?;
-        if output_identity == source_identity {
-            bail!(
-                "publication drift output {} aliases protected evidence source {}",
-                out.display(),
-                source.display()
-            );
-        }
+    match authority {
+        Some(authority) => crate::file_identity::ensure_distinct_output(out, &[input, authority]),
+        None => crate::file_identity::ensure_distinct_output(out, &[input]),
     }
-
-    match fs::symlink_metadata(out) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
-                bail!(
-                    "publication drift output {} must be a regular file and must not be a symlink",
-                    out.display()
-                );
-            }
-            for source in protected.into_iter().flatten() {
-                // Deliberate proceed-with-evidence: a source that is absent right
-                // now cannot be hard-link aliased at this instant, and a
-                // declared-but-unreadable manifest is a modeled outcome downstream
-                // (`AuthoritySource::Invalid` produces a NotProven receipt), so only
-                // existing sources need identity proof. Any other inspection error
-                // propagates and blocks the run.
-                match fs::symlink_metadata(source) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(error) => {
-                        return Err(error).wrap_err_with(|| {
-                            format!("inspecting protected evidence source {}", source.display())
-                        });
-                    }
-                }
-                if same_file_identity(out, source)? {
-                    bail!(
-                        "publication drift output {} is a hard-link alias of protected evidence source {}",
-                        out.display(),
-                        source.display()
-                    );
-                }
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(error).wrap_err_with(|| {
-                format!("inspecting publication drift output {}", out.display())
-            });
-        }
-    }
-    Ok(())
-}
-
-fn resolved_candidate_path(path: &Path) -> Result<PathBuf> {
-    if path.as_os_str().is_empty() {
-        return Err(eyre!("publication drift path must not be empty"));
-    }
-    if path.exists() {
-        return fs::canonicalize(path)
-            .wrap_err_with(|| format!("canonicalizing publication drift path {}", path.display()));
-    }
-
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| eyre!("publication drift path has no file name: {}", path.display()))?;
-    let parent =
-        path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let canonical_parent = fs::canonicalize(parent).wrap_err_with(|| {
-        format!("canonicalizing publication drift parent {}", parent.display())
-    })?;
-    normalize_lexically(&canonical_parent.join(file_name))
-}
-
-fn normalize_lexically(path: &Path) -> Result<PathBuf> {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
-            Component::RootDir => normalized.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    bail!("publication drift path escapes its filesystem root: {}", path.display());
-                }
-            }
-            Component::Normal(segment) => normalized.push(segment),
-        }
-    }
-    Ok(normalized)
-}
-
-#[cfg(unix)]
-fn same_file_identity(output: &Path, source: &Path) -> Result<bool> {
-    use std::os::unix::fs::MetadataExt;
-
-    // Deliberate proceed-with-evidence: an absent source cannot be hard-link
-    // aliased at this instant, so treating it as distinct is proven by direct
-    // observation rather than assumed; every other metadata failure propagates
-    // and blocks the run. The caller resolves absence before this comparison.
-    let output = fs::metadata(output).wrap_err_with(|| {
-        format!("reading publication drift output metadata {}", output.display())
-    })?;
-    let source = match fs::metadata(source) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).wrap_err_with(|| {
-                format!("reading protected evidence metadata {}", source.display())
-            });
-        }
-    };
-    Ok(output.dev() == source.dev() && output.ino() == source.ino())
-}
-
-/// Decide whether two existing paths denote the same underlying Windows file.
-///
-/// Fail closed: when either kernel identity cannot be established, the drift
-/// guard refuses to classify the pair as distinct, because proceeding toward an
-/// overwrite without identity proof could clobber protected evidence through an
-/// unproven alias. Callers resolve absence first (a nonexistent source cannot
-/// be aliased at that instant); this comparison only accepts proven answers.
-#[cfg(windows)]
-fn same_file_identity(output: &Path, source: &Path) -> Result<bool> {
-    let output_identity =
-        crate::file_identity::windows_file_identity(output).wrap_err_with(|| {
-            format!("reading publication drift output identity {}", output.display())
-        })?;
-    let source_identity =
-        crate::file_identity::windows_file_identity(source).wrap_err_with(|| {
-            format!("reading protected evidence source identity {}", source.display())
-        })?;
-    let (Some(output_identity), Some(source_identity)) = (output_identity, source_identity) else {
-        bail!(
-            "publication drift cannot prove {} is distinct from protected evidence source {}; \
-             Windows file identity is unavailable",
-            output.display(),
-            source.display()
-        );
-    };
-    Ok(output_identity == source_identity)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn same_file_identity(_output: &Path, _source: &Path) -> Result<bool> {
-    // Canonical path equality above covers direct paths and symlink aliases on every platform.
-    // Stable hard-link identities are not exposed by the standard library on this platform.
-    Ok(false)
 }
 
 fn write_receipt(path: &Path, receipt: &Receipt) -> Result<()> {
@@ -268,6 +121,23 @@ mod output_tests {
     use color_eyre::eyre::{Result, bail};
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn receipt_creation_never_materializes_a_missing_authority_path() -> Result<()> {
+        let temp = TempDir::new()?;
+        let input = temp.path().join("observation.json");
+        fs::write(&input, super::test_support::CLEAN)?;
+        let missing = temp.path().join("fixtures/publication_drift/publication_manifest.v1.json");
+        for out in [missing.join("receipt.json"), temp.path().join("fixtures")] {
+            let result = super::run_with_paths(input.clone(), temp.path().into(), out);
+            if !result.is_err_and(|error| error.to_string().contains("protected evidence source"))
+                || temp.path().join("fixtures").exists()
+            {
+                bail!("unsafe receipt path altered a missing authority path");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn output_cannot_equal_the_observation() -> Result<()> {

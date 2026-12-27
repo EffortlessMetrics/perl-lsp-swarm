@@ -58,9 +58,9 @@ pub(crate) fn subject_identity(
     let cargo = capture("cargo", &["--version"]).unwrap_or_else(|| "unknown".to_string());
     let host = parse_rustc_host(&rustc).unwrap_or_else(|| "unknown".to_string());
     let git_sha =
-        capture_in(root, "git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
-    let tree_clean =
-        capture_in(root, "git", &["status", "--porcelain"]).is_some_and(|value| value.is_empty());
+        capture_git(root, &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    let tree_clean = capture_git(root, &["status", "--porcelain", "--untracked-files=normal"])
+        .is_some_and(|value| value.is_empty());
     let workspace_version = workspace_version(root).unwrap_or_else(|error| {
         limitations.push(format!("workspace version unavailable: {error}"));
         "unknown".to_string()
@@ -311,7 +311,7 @@ fn declared_source_sha(value: &str) -> String {
     if is_full_git_sha(value) { normalize_git_sha(value) } else { "unknown".to_string() }
 }
 
-fn is_full_git_sha(value: &str) -> bool {
+pub(super) fn is_full_git_sha(value: &str) -> bool {
     let trimmed = value.trim();
     trimmed.len() == 40 && trimmed.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -441,7 +441,8 @@ fn measure_archive(
         bail!("{} is not a .tar.gz archive", path.display());
     }
     let artifact = measure_file(root, path)?;
-    let embedded_binaries = read_archive_binaries(path)?;
+    let file = File::open(path).with_context(|| format!("opening archive {}", path.display()))?;
+    let embedded_binaries = read_tar_binaries(file, &BINARY_NAMES, None)?;
     let matches_directory = BINARY_NAMES.iter().all(|name| {
         let embedded = embedded_binaries.get(*name);
         let extracted = directory_binaries.get(*name);
@@ -455,50 +456,65 @@ fn measure_archive(
     Ok(ArchiveEvidence { artifact, embedded_binaries, matches_directory })
 }
 
-fn read_archive_binaries(path: &Path) -> Result<BTreeMap<String, EmbeddedArtifact>> {
-    let file = File::open(path).with_context(|| format!("opening archive {}", path.display()))?;
-    let decoder = GzDecoder::new(file);
+pub(super) fn read_member(mut entry: impl Read, declared: u64) -> Result<EmbeddedArtifact> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut bytes_count = 0_u64;
+    loop {
+        let read = entry.read(&mut buffer).context("reading archive member")?;
+        if read == 0 {
+            break;
+        }
+        bytes_count = bytes_count
+            .checked_add(u64::try_from(read).context("archive read length exceeds u64")?)
+            .ok_or_else(|| eyre!("archive member length exceeds u64"))?;
+        hasher.update(&buffer[..read]);
+    }
+    if bytes_count == 0 || bytes_count != declared {
+        bail!("empty or incomplete archive member");
+    }
+    Ok(EmbeddedArtifact { bytes: bytes_count, sha256: hex_lower(&hasher.finalize()) })
+}
+
+pub(super) fn read_tar_binaries(
+    reader: impl Read,
+    names: &[&str],
+    parent: Option<&str>,
+) -> Result<BTreeMap<String, EmbeddedArtifact>> {
+    let decoder = GzDecoder::new(reader);
     let mut archive = Archive::new(decoder);
     let mut binaries = BTreeMap::new();
 
     for entry in archive.entries().context("reading archive entries")? {
-        let mut entry = entry.context("reading archive entry")?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
+        let entry = entry.context("reading archive entry")?;
         let entry_path = entry.path().context("reading archive entry path")?.into_owned();
         let Some(base_name) = entry_path.file_name().and_then(OsStr::to_str).map(ToOwned::to_owned)
         else {
             continue;
         };
-        if !BINARY_NAMES.contains(&base_name.as_str()) {
+        if !names.contains(&base_name.as_str()) {
             continue;
+        }
+        if !entry.header().entry_type().is_file() {
+            bail!("archive member `{base_name}` is not a regular file");
+        }
+        if parent.is_some_and(|dir| entry_path.parent() != Some(Path::new(dir))) {
+            bail!("wrong archive directory for `{base_name}`");
+        }
+        if entry.size() == 0 {
+            bail!("archive contains empty binary `{base_name}`");
         }
         if binaries.contains_key(&base_name) {
             bail!("archive contains duplicate `{base_name}` entries");
         }
-        let mut hasher = Sha256::new();
-        let mut buffer = [0_u8; 64 * 1024];
-        let mut bytes_count = 0_u64;
-        loop {
-            let read = entry
-                .read(&mut buffer)
-                .with_context(|| format!("reading `{base_name}` from archive"))?;
-            if read == 0 {
-                break;
-            }
-            bytes_count = bytes_count
-                .checked_add(u64::try_from(read).context("archive read length exceeds u64")?)
-                .ok_or_else(|| eyre!("archive member length exceeds u64"))?;
-            hasher.update(&buffer[..read]);
-        }
-        binaries.insert(
-            base_name,
-            EmbeddedArtifact { bytes: bytes_count, sha256: hex_lower(&hasher.finalize()) },
-        );
+        let declared = entry.size();
+        binaries.insert(base_name, read_member(entry, declared)?);
     }
 
-    for name in BINARY_NAMES {
+    // Tar may stop on a zero block before gzip checks its checksum and trailer.
+    std::io::copy(&mut archive.into_inner(), &mut std::io::sink())
+        .context("verifying gzip trailer")?;
+    for &name in names {
         if !binaries.contains_key(name) {
             bail!("archive is missing required binary `{name}`");
         }
@@ -595,7 +611,7 @@ fn target_matches_file_description(target: &str, description: &str) -> bool {
 
 fn workspace_version(root: &Path) -> Result<String> {
     let raw = fs::read_to_string(root.join("Cargo.toml")).context("reading root Cargo.toml")?;
-    let value: toml::Value = raw.parse().context("parsing root Cargo.toml")?;
+    let value: toml::Table = raw.parse().context("parsing root Cargo.toml")?;
     value
         .get("workspace")
         .and_then(|workspace| workspace.get("package"))
@@ -631,8 +647,8 @@ fn capture(program: &str, args: &[&str]) -> Option<String> {
     capture_command(Command::new(program), args)
 }
 
-fn capture_in(root: &Path, program: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new(program);
+fn capture_git(root: &Path, args: &[&str]) -> Option<String> {
+    let mut command = xtask::git_environment::isolate(Command::new("git"));
     command.current_dir(root);
     capture_command(command, args)
 }
@@ -673,7 +689,7 @@ fn measure_sha256(path: &Path) -> Result<String> {
 
 /// `sha2` digests are byte arrays with no `LowerHex` implementation; render
 /// them the way the other xtask hashing paths already do.
-fn hex_lower(bytes: &[u8]) -> String {
+pub(super) fn hex_lower(bytes: &[u8]) -> String {
     let mut output = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         output.push(char::from_digit(u32::from(byte >> 4), 16).unwrap_or('0'));

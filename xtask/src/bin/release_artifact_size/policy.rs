@@ -26,6 +26,10 @@ pub(crate) const SAFE_ICF_RUSTFLAGS: &str =
 /// The release binaries compared by a measurement.
 pub(crate) const BINARY_NAMES: [&str; 2] = ["perllsp", "perl-dap"];
 
+/// Per-executable engineering target from #19436. No public archive limit
+/// has been established. A caller cannot set one by passing a CLI option.
+pub(crate) const ENGINEERING_CAP_BYTES: u64 = 10 * 1024 * 1024;
+
 /// The exact native macOS target triples governed by issue #5432. Adoption is
 /// restricted to these; no other triple may earn `adopt`.
 pub(crate) const GOVERNED_TARGETS: [&str; 2] = ["aarch64-apple-darwin", "x86_64-apple-darwin"];

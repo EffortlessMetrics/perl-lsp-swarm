@@ -4114,6 +4114,7 @@ dependencies = [
  "jsonschema",
  "libc",
  "notify",
+ "object",
  "perl-ci-hygiene",
  "perl-core-harness",
  "perl-core-harness-types",
