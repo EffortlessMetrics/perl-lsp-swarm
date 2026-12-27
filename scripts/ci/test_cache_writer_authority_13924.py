@@ -38,8 +38,10 @@ EXPECTED_CACHES = {
 }
 EXPECTED_JOB_IF = {
     "platform-overrides": (
-        "needs.draft-pr-check.outputs.run_ci == 'true' && "
-        "needs.preflight-latest-check.outputs.is_latest == 'true'"
+        "!cancelled() && needs.draft-pr-check.result == 'success' && "
+        "(needs.draft-pr-check.outputs.windows_only == 'true' || "
+        "(needs.draft-pr-check.outputs.run_ci == 'true' && "
+        "needs.preflight-latest-check.outputs.is_latest == 'true'))"
     ),
     "repository-contract": (
         "(github.event_name == 'pull_request' || github.event_name == 'merge_group') && "
@@ -60,7 +62,7 @@ EXPECTED_JOB_IF = {
     ),
 }
 EXPECTED_STEP_IF = {
-    "platform-overrides": None,
+    "platform-overrides": "needs.draft-pr-check.outputs.windows_only != 'true'",
     "repository-contract": None,
     "public-api-pr": "env.RUN_API_RATCHET == 'true'",
     "semver-pr": "needs.draft-pr-check.outputs.api_scope == 'true'",
