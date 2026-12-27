@@ -1,0 +1,9 @@
+project: product
+component: Performance and reliability
+kind: Security
+body: "A symlink inside a project that points to a missing file outside it is now refused by the workspace path check."
+time: 2026-12-25T08:50:00Z
+custom:
+  PR: "19967"
+  Slug: dangling-symlink
+  Breaking: "no"

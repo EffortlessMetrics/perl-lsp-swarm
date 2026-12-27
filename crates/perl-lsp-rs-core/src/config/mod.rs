@@ -5511,11 +5511,14 @@ profile = "recommended"
     #[test]
     fn apply_to_workspace_config_rejects_traversal_include_paths() -> TestResult {
         let temp = tempfile::tempdir()?;
+        // macOS temporary directories sit behind a link (/var), which would turn
+        // this into the symlink case.
+        let root = temp.path().canonicalize()?;
         let mut workspace = WorkspaceConfig::default();
         let mut project = ProjectConfig::default();
         project.perl.include_paths = vec!["../../../../etc".to_string(), "vendor/lib".to_string()];
 
-        let rejected = project.apply_to_workspace_config(&mut workspace, temp.path());
+        let rejected = project.apply_to_workspace_config(&mut workspace, &root);
 
         assert_eq!(workspace.include_paths, vec!["vendor/lib".to_string()]);
         assert_eq!(rejected.len(), 1);

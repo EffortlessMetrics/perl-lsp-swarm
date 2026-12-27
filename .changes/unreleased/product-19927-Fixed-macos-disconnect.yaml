@@ -1,0 +1,9 @@
+project: product
+component: Performance and reliability
+kind: Fixed
+body: "On macOS, disconnecting the debugger from an attached program no longer reports an error when the program closed the connection first."
+time: 2026-12-25T08:50:00Z
+custom:
+  PR: "19967"
+  Slug: macos-disconnect
+  Breaking: "no"
