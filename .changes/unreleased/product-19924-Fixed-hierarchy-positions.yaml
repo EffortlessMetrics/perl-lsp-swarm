@@ -1,0 +1,13 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: >-
+  Choosing a parent or child class in the type hierarchy opens the package
+  or class it names, in whichever workspace file declares it, instead of the
+  top of the file you started from. Call and type hierarchy also keep working
+  after a form feed or other unusual line separator (#19166).
+time: 2026-12-25T07:00:00Z
+custom:
+  PR: 19924
+  Slug: hierarchy-positions
+  Breaking: "no"
