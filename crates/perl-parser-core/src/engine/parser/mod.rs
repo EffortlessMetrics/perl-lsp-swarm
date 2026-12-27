@@ -515,7 +515,8 @@ impl<'a> Parser<'a> {
 
     fn begin_operation(&mut self) {
         self.operation.begin();
-        self.block_depth = 0;
+        // Zero unless this parser runs on an adopting parser's stack.
+        self.block_depth = self.operation.config().inherited_block_depth();
         // #8786: the retained diagnostics are operation-scoped too. `begin`
         // zeroes the charge counters, so leaving the vector behind would let a
         // second operation return the first operation's diagnostics while

@@ -46,6 +46,9 @@ pub struct ParserConfigIdentity {
     /// Recursion depth already spent by the operation that started this one.
     /// Zero except for a nested parse, which shares its parent's stack.
     inherited_depth: usize,
+    /// Block nesting already open in the operation that started this one, for
+    /// the same reason. Seeds [`super::Parser::block_depth`].
+    inherited_block_depth: usize,
 }
 
 impl ParserConfigIdentity {
@@ -61,6 +64,7 @@ impl ParserConfigIdentity {
             max_recursion_depth: super::MAX_RECURSION_DEPTH,
             max_block_nesting_depth: super::MAX_BLOCK_NESTING_DEPTH,
             inherited_depth: 0,
+            inherited_block_depth: 0,
         }
     }
 
@@ -90,6 +94,11 @@ impl ParserConfigIdentity {
     /// syntactic context, not this resource-control authority.
     pub fn max_block_nesting_depth(self) -> usize {
         self.max_block_nesting_depth
+    }
+
+    /// Block nesting a parser with this configuration starts from.
+    pub(crate) fn inherited_block_depth(self) -> usize {
+        self.inherited_block_depth
     }
 }
 
@@ -327,9 +336,13 @@ impl ParserOperationContext {
     /// Configuration for a nested parse whose tree this operation adopts.
     ///
     /// The nested parser runs on this one's stack, so it continues from the
-    /// current recursion depth as well as from the remaining core allowance.
-    pub(crate) fn nested_config(&self) -> ParserConfigIdentity {
+    /// current recursion depth and from `block_depth`, the parser's current
+    /// block nesting, as well as from the remaining core allowance. Plain
+    /// blocks spend no recursion depth, so a nested parse that started again
+    /// from zero blocks would get a fresh block allowance at every level.
+    pub(crate) fn nested_config(&self, block_depth: usize) -> ParserConfigIdentity {
         ParserConfigIdentity {
+            inherited_block_depth: block_depth,
             inherited_depth: self.config.inherited_depth.saturating_add(self.tracker.current_depth),
             ..self.config.with_budget(self.remaining_core_budget())
         }

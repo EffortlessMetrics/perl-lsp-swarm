@@ -580,7 +580,7 @@ impl<'a> Parser<'a> {
             // allowance, so recursive fused dereferences cannot each spend a
             // fresh full budget, and its nodes, tokens and diagnostics are then
             // adopted into this operation's accounting (#8786).
-            let nested_config = self.operation.nested_config();
+            let nested_config = self.operation.nested_config(self.block_depth);
             let (operand, diagnostics, adopted_nodes, adopted_tokens) =
                 match parse_inline_expression(inner_text, token.start() + 2, nested_config) {
                     Ok(parts) => parts,
@@ -786,7 +786,7 @@ impl<'a> Parser<'a> {
             // Diagnostics stay dropped, uncharged, exactly as before #15731,
             // except a depth refusal: dropping that would accept a file whose
             // body was never analyzed (#18537).
-            let nested_config = self.operation.nested_config();
+            let nested_config = self.operation.nested_config(self.block_depth);
             let (body, usage) = match fused_typeglob_body(&name, token.start(), nested_config) {
                 Ok(parts) => parts,
                 Err((refusal, usage)) => {

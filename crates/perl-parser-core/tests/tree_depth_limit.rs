@@ -118,6 +118,45 @@ fn self_nesting_constructs_hit_a_limit_instead_of_the_stack() -> TestResult {
     Ok(())
 }
 
+/// Plain blocks spend no recursion depth, so every `*{...}` body must count the
+/// blocks already open around it. Otherwise each one allows another 192.
+#[test]
+fn typeglob_bodies_share_the_block_limit_of_the_blocks_around_them() -> TestResult {
+    let limit = 192;
+    let outer = limit / 2;
+    for tail in ["", " = 1"] {
+        let nested = |inner: usize| {
+            let body = format!("{}$x;{}", "{".repeat(inner), "}".repeat(inner));
+            format!("{}*{{{body}}}{tail};{}", "{".repeat(outer), "}".repeat(outer))
+        };
+
+        // A block is not a supported typeglob body, so this may be a syntax
+        // error, but it is within the limit.
+        let allowed = parse(nested(limit - outer))?;
+        assert!(
+            !allowed.as_ref().is_err_and(ParseError::is_recursion_limit),
+            "{tail:?}: {:?}",
+            allowed.err()
+        );
+
+        let refused = parse(nested(limit - outer + 1))?;
+        assert_eq!(
+            refused.err(),
+            Some(ParseError::NestingTooDeep { depth: limit + 1, max_depth: limit }),
+            "{tail:?}"
+        );
+    }
+
+    // Each construct alone stays inside its own limit here; together they would
+    // hold about 3,800 blocks on the stack.
+    let levels = 20;
+    let open = format!("{}*{{", "{".repeat(190));
+    let close = format!("}}{}", "}".repeat(190));
+    let result = parse(format!("{}$x{}", open.repeat(levels), close.repeat(levels)))?;
+    assert!(result.as_ref().is_err_and(ParseError::is_recursion_limit), "{:?}", result.err());
+    Ok(())
+}
+
 #[test]
 fn long_else_chains_parse_and_stay_right_associative() -> TestResult {
     let arms = 400;
