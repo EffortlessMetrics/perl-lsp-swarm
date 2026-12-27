@@ -674,6 +674,71 @@ fn closing_a_file_that_cannot_be_read_keeps_its_facts() {
     assert_eq!(index_symbols(&server, "locked").len(), 1);
 }
 
+/// Make a file that exists fail to open with an error other than "not found",
+/// for as long as the returned guard lives. Unlike a permission change, this
+/// also holds for root.
+#[cfg(any(unix, windows))]
+fn make_unreadable(dir: &TempDir, name: &str) -> Option<std::fs::File> {
+    let path = dir.path().join(name);
+    #[cfg(unix)]
+    let guard = {
+        std::fs::remove_file(&path).expect("remove file");
+        std::os::unix::fs::symlink(&path, &path).expect("link the file to itself");
+        None
+    };
+    #[cfg(windows)]
+    let guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut options = std::fs::OpenOptions::new();
+        Some(options.read(true).share_mode(0).open(&path).expect("lock file"))
+    };
+    let error = std::fs::File::open(&path).expect_err("the file must be unreadable");
+    assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+    guard
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn closing_a_file_that_cannot_be_read_drops_discarded_edits() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "discarded_locked.pl");
+    let on_disk = "sub on_disk { }\n";
+    write_file(&dir, "discarded_locked.pl", on_disk);
+    let server = LspServer::new();
+    did_open(&server, &uri, on_disk);
+    did_change_full(&server, &uri, 2, "sub on_disk { }\nsub typed { }\n");
+    assert_eq!(index_symbols(&server, "typed").len(), 1);
+
+    let _guard = make_unreadable(&dir, "discarded_locked.pl");
+    did_close(&server, &uri);
+    assert!(
+        index_symbols(&server, "typed").is_empty(),
+        "discarded edits must leave the index even if the disk is unreadable (#17740)"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn closing_a_file_that_changed_and_cannot_be_read_drops_its_facts() {
+    let dir = TempDir::new().expect("tempdir");
+    let uri = file_uri(&dir, "changed_locked.pl");
+    let opened = "sub opened { }\n";
+    write_file(&dir, "changed_locked.pl", opened);
+    let server = LspServer::new();
+    did_open(&server, &uri, opened);
+    write_file(&dir, "changed_locked.pl", "sub rewritten { }\n");
+    watched_changes(&server, &uri, 2);
+    wait_for_index_tasks(&server);
+    assert_eq!(index_symbols(&server, "opened").len(), 1, "the open buffer keeps authority");
+
+    let _guard = make_unreadable(&dir, "changed_locked.pl");
+    did_close(&server, &uri);
+    assert!(
+        index_symbols(&server, "opened").is_empty(),
+        "text that the disk is known to have replaced must leave the index"
+    );
+}
+
 #[test]
 fn a_closed_file_does_not_come_back_after_its_workspace_folder_is_removed() {
     let dir = TempDir::new().expect("tempdir");

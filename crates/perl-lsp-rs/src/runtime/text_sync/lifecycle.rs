@@ -8,6 +8,8 @@ use crate::runtime::workspace::{
     OpenDocumentsHandle, path_is_in_current_workspace, read_perl_source_file,
 };
 #[cfg(feature = "workspace")]
+use crate::state::FIRST_ACCEPTED_DOCUMENT_GENERATION;
+#[cfg(feature = "workspace")]
 use perl_workspace::workspace_index::{SourceCommit, SourceCommitOutcome};
 #[cfg(feature = "workspace")]
 use std::path::Path;
@@ -61,8 +63,20 @@ impl LspServer {
                 #[cfg(all(test, feature = "workspace"))]
                 crate::runtime::readiness::notify_indexing_commit_gate(&self.indexing_commit_gate);
                 // Consume any divergence marker once, before eviction (#8041).
-                // The comparison with the disk below covers what it reports.
+                // The comparison with the disk below covers what it reports,
+                // unless the disk could not be read.
+                #[cfg(feature = "workspace")]
+                let diverged = self.take_backing_file_transition(uri).is_some();
+                #[cfg(not(feature = "workspace"))]
                 let _ = self.take_backing_file_transition(uri);
+                // An edited buffer may hold text that never reached the disk.
+                #[cfg(feature = "workspace")]
+                let edited = {
+                    let documents = self.documents_guard();
+                    self.get_document(&documents, uri).is_some_and(|document| {
+                        document.current_generation() > FIRST_ACCEPTED_DOCUMENT_GENERATION.get()
+                    })
+                };
                 self.evict_open_document_session_state(uri);
                 self.clear_formatting_receipt_for_close(uri);
 
@@ -77,10 +91,12 @@ impl LspServer {
                             text.as_ref().is_some_and(|text| index.is_indexed_text(uri, text))
                         }
                         // Without the disk to compare with, keep the facts
-                        // until a later event confirms the content.
+                        // only if neither the buffer nor the file was seen to
+                        // change. Discarded edits must not outlive the buffer
+                        // (#17740); a later event brings the disk text back.
                         Err(error) => {
                             tracing::debug!(uri, %error, "Could not read the closed document");
-                            true
+                            !edited && !diverged
                         }
                     };
                     for key in Self::uri_key_variants(uri) {
