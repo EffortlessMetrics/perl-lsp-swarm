@@ -753,15 +753,6 @@ const OWNERSHIP: &[OwnershipRow] = &[
         "#8386"
     ),
     row!(
-        "core_module_notice_shown",
-        ClientSession,
-        "Arc<AtomicBool>",
-        "server session",
-        "server session",
-        false,
-        "#16551"
-    ),
-    row!(
         "module_ambiguity_notices",
         AnalysisServices,
         "Arc<owned store>",
