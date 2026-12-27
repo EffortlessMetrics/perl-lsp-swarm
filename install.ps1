@@ -801,7 +801,9 @@ function Set-StandaloneCurrentSelection {
     $current = Join-Path $store "current"
     Invoke-ProductUnitFaultIfRequested -Barrier "before_commit" -AllowFault $AllowFault
     $oldRel = Read-StandalonePointerRelative -Path $current -Store $store
-    if (-not [string]::IsNullOrWhiteSpace($oldRel)) {
+    # Installing the selected unit again must not overwrite the record of the
+    # unit before it, or there is nothing left to go back to.
+    if (-not [string]::IsNullOrWhiteSpace($oldRel) -and $oldRel -ne "candidates\$CandidateId") {
         Write-StandalonePointerFile -Path (Join-Path $store "previous") -RelativeTarget $oldRel
     }
     Write-StandalonePointerFile -Path $current -RelativeTarget "candidates\$CandidateId"
@@ -837,8 +839,42 @@ function Set-StandalonePathVisibleSelectors {
     }
     foreach ($legacyExe in @((Join-Path $InstallDir "$Name.exe"), (Join-Path $InstallDir "$DapName.exe"))) {
         if (Test-Path -LiteralPath $legacyExe) {
-            Remove-Item -LiteralPath $legacyExe -Force
+            Remove-StandaloneLegacyExe -Path $legacyExe -InstallDir $InstallDir
         }
+    }
+}
+
+# An editor often still runs the program that an upgrade replaces. Windows does
+# not delete a running program but does rename it, so move it out of the way. The
+# process keeps running, and a later install deletes the file.
+function Remove-StandaloneLegacyExe {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$InstallDir
+    )
+    try {
+        Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return
+    } catch {
+        $deleteError = $_.Exception.Message
+    }
+    $leaf = [IO.Path]::GetFileName($Path)
+    $aside = Join-Path (Get-StandaloneProductStore -InstallDir $InstallDir) ("attempts\old-" + [guid]::NewGuid().ToString("N") + "-$leaf")
+    try {
+        Move-Item -LiteralPath $Path -Destination $aside -ErrorAction Stop
+    } catch {
+        throw "$leaf is in use, so it could not be replaced. The version you had still works. Close your editors and any other program that uses $leaf, then run this installer again. ($deleteError)"
+    }
+    Write-Warning "$leaf is still running the version you had. Restart your editor to use the one just installed."
+}
+
+function Remove-StandaloneAsideExes {
+    param([Parameter(Mandatory = $true)][string]$InstallDir)
+    $attempts = Join-Path (Get-StandaloneProductStore -InstallDir $InstallDir) "attempts"
+    if (Test-Path -LiteralPath $attempts) {
+        # One that is still running stays until the next install.
+        Get-ChildItem -LiteralPath $attempts -Filter "old-*.exe" -File |
+            Remove-Item -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -953,6 +989,7 @@ function Install-StandaloneProductUnit {
     $disposition = Get-StagedProductUnitDisposition -ExtractDir $ExtractDir -Mode $Mode
     $store = Get-StandaloneProductStore -InstallDir $InstallDir
     New-Item -ItemType Directory -Path $store -Force | Out-Null
+    Remove-StandaloneAsideExes -InstallDir $InstallDir
 
     $legacy = ConvertTo-StandaloneLegacyCandidate -InstallDir $InstallDir
     if ($null -ne $legacy) {

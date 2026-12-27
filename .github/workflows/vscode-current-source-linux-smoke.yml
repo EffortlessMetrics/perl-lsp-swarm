@@ -141,6 +141,27 @@ jobs:
           PERL_LSP_SMOKE_RECEIPTS_DIR: ${{ github.workspace }}/target/receipts/vscode-smoke/installed-first-hour-stable
         run: xvfb-run -a npm run test:published:local
 
+      - name: Upgrade from v0.17.0 and go back under Xvfb
+        # #5903: until the version bump lands the candidate is v0.17.0 as well, and
+        # there is nothing to upgrade.
+        if: ${{ always() && steps.build.outcome == 'success' }}
+        env:
+          PRIOR_URL: https://github.com/EffortlessMetrics/perl-lsp/releases/download/v0.17.0/perl-lsp-rs-0.17.0.vsix
+          PRIOR_SHA256: b67d84a149efd99ae26310742bc3773c6a4644258391796489b7a9476d2e47d4
+          SERVER_DIR: ${{ runner.temp }}/perl-lsp-current-source-target/release
+        run: |
+          set -euo pipefail
+          if [ "$(node -p "require('./package.json').version")" = 0.17.0 ]; then
+            echo "::notice::Upgrade and rollback NOT RUN: this candidate is still version 0.17.0"
+            exit 0
+          fi
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/prior.vsix" "$PRIOR_URL"
+          echo "$PRIOR_SHA256  $RUNNER_TEMP/prior.vsix" | sha256sum --check
+          install -D -m 755 -t bin/linux-x64 "$SERVER_DIR/perllsp" "$SERVER_DIR/perl-dap"
+          npm exec --offline --no -- vsce package --out "$RUNNER_TEMP/candidate.vsix"
+          xvfb-run -a node scripts/run-version-transition-smoke.js \
+            "$RUNNER_TEMP/prior.vsix" "$RUNNER_TEMP/candidate.vsix"
+
       - name: Record exact-subject scheduling result
         if: always()
         working-directory: .

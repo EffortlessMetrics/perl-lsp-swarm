@@ -64,6 +64,10 @@ jobs:
           PERL_LSP_REQUIRE_TAR_PROFILES: '1'
         run: bash scripts/tests/test-installer-archive-safety.sh
 
+      # #5903: install, upgrade and go back, as a user of v0.17.0 would.
+      - name: Run upgrade and rollback controls
+        run: bash scripts/tests/test-install-version-transition.sh
+
       - name: Run product-unit promotion controls
         run: bash scripts/tests/test-installer-product-unit-promotion.sh
 
