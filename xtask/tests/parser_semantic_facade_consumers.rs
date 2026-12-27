@@ -65,6 +65,8 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::OnceLock,
+    thread,
 };
 
 use syn::{UseTree, visit::Visit};
@@ -449,21 +451,19 @@ fn collect_rs_files(
     }
 }
 
-fn unregistered_facade_imports() -> (Vec<(String, String)>, Vec<String>) {
-    let root = repo_root();
-    let mut files = Vec::new();
-    let mut failures = Vec::new();
-    for scan_root in SCAN_ROOTS {
-        collect_rs_files(&root.join(scan_root), scan_root, &mut files, &mut failures);
-    }
-    files.sort();
+#[derive(Debug, Default, PartialEq, Eq)]
+struct FacadeScan {
+    violations: Vec<(String, String)>,
+    failures: Vec<String>,
+}
 
-    let mut violations = Vec::new();
+fn scan_batch(root: &Path, files: &[String]) -> FacadeScan {
+    let mut scan = FacadeScan::default();
     for relative in files {
-        let source = match fs::read_to_string(root.join(&relative)) {
+        let source = match fs::read_to_string(root.join(relative)) {
             Ok(source) => source,
             Err(error) => {
-                failures.push(format!("read {relative}: {error}"));
+                scan.failures.push(format!("read {relative}: {error}"));
                 continue;
             }
         };
@@ -474,18 +474,105 @@ fn unregistered_facade_imports() -> (Vec<(String, String)>, Vec<String>) {
                         .iter()
                         .any(|exception| exception.path == relative && exception.token == hit)
                     {
-                        violations.push((relative.clone(), hit));
+                        scan.violations.push((relative.clone(), hit));
                     }
                 }
             }
             Err(error) => {
                 if !UNPARSEABLE_NON_SOURCE.iter().any(|known| known.path == relative) {
-                    failures.push(format!("{relative}: {error}"));
+                    scan.failures.push(format!("{relative}: {error}"));
                 }
             }
         }
     }
-    (violations, failures)
+    scan
+}
+
+/// The paths are already sorted. Join contiguous batches in that order so a
+/// faster parser cannot change which violation or scan failure appears first.
+fn scan_files(root: &Path, files: &[String], capacity: usize) -> FacadeScan {
+    let workers = capacity.min(4).min(files.len());
+    if workers < 2 {
+        return scan_batch(root, files);
+    }
+    thread::scope(|scope| {
+        let handles: Vec<_> = files
+            .chunks(files.len().div_ceil(workers))
+            .map(|batch| {
+                thread::Builder::new().spawn_scoped(scope, move || scan_batch(root, batch))
+            })
+            .collect();
+        let mut scan = FacadeScan::default();
+        for worker in handles {
+            match worker {
+                Ok(handle) => match handle.join() {
+                    Ok(batch) => {
+                        scan.violations.extend(batch.violations);
+                        scan.failures.extend(batch.failures);
+                    }
+                    Err(_) => scan.failures.push("facade scan worker panicked".into()),
+                },
+                Err(error) => scan.failures.push(format!("start facade scan worker: {error}")),
+            }
+        }
+        scan
+    })
+}
+
+/// Both assertions read the same immutable checkout in this test process.
+/// Keep failures with findings. Running either filter alone still scans everything.
+fn unregistered_facade_imports() -> &'static FacadeScan {
+    static SCAN: OnceLock<FacadeScan> = OnceLock::new();
+    SCAN.get_or_init(|| {
+        let root = repo_root();
+        let mut files = Vec::new();
+        let mut failures = Vec::new();
+        for scan_root in SCAN_ROOTS {
+            collect_rs_files(&root.join(scan_root), scan_root, &mut files, &mut failures);
+        }
+        files.sort();
+        let capacity = thread::available_parallelism().map_or(1, usize::from);
+        let scan = scan_files(&root, &files, capacity);
+        failures.extend(scan.failures);
+        FacadeScan { violations: scan.violations, failures }
+    })
+}
+
+#[test]
+fn parallel_scan_preserves_every_finding_and_failure_in_source_order() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::write(root.join("a.rs"), "use perl_parser::semantic::Item;")?;
+    fs::write(root.join("b.rs"), "fn incomplete(")?;
+    fs::write(root.join("c.rs"), "use perl_parser as pp; use pp::symbol::Symbol;")?;
+    fs::write(root.join("e.rs"), "const TEXT: &str = \"use perl_parser::semantic::Item;\";")?;
+    fs::write(root.join("f.rs"), "use perl_parser::wrapper::semantic::Item;")?;
+    fs::write(root.join("g.rs"), "struct Missing {")?;
+    let files = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs", "g.rs"].map(String::from);
+    let serial = scan_files(root, &files, 1);
+    anyhow::ensure!(
+        serial.violations
+            == [
+                ("a.rs".into(), "perl_parser::semantic".into()),
+                ("c.rs".into(), "perl_parser::symbol".into()),
+                ("f.rs".into(), "perl_parser::semantic".into()),
+            ],
+        "wrong findings: {serial:?}"
+    );
+    let [first, second, third] = serial.failures.as_slice() else {
+        anyhow::bail!("missing scan failures: {serial:?}");
+    };
+    anyhow::ensure!(
+        first.starts_with("b.rs: parse:")
+            && second.starts_with("read d.rs:")
+            && third.starts_with("g.rs: parse:"),
+        "wrong failure order: {serial:?}"
+    );
+    for capacity in [0, 2, 3, 4, 64] {
+        anyhow::ensure!(scan_files(root, &files, capacity) == serial, "scan drift at {capacity}");
+        anyhow::ensure!(scan_files(root, &[], capacity) == FacadeScan::default());
+    }
+    Ok(())
 }
 
 #[test]
@@ -512,7 +599,7 @@ fn crate_renames_are_resolved_before_matching() {
 
 #[test]
 fn no_consumer_imports_semantic_authority_through_perl_parser() {
-    let (violations, failures) = unregistered_facade_imports();
+    let FacadeScan { violations, failures } = unregistered_facade_imports();
     assert!(
         failures.is_empty(),
         "governed scan must reach every governed file (issue #11377): {failures:?}"
@@ -705,7 +792,7 @@ fn scan_reaches_every_directory_of_each_governed_member() {
 /// first and silently break the second.
 #[test]
 fn fixture_bearing_guard_files_are_scanned_without_reporting_their_own_fixtures() {
-    let (violations, failures) = unregistered_facade_imports();
+    let FacadeScan { violations, failures } = unregistered_facade_imports();
     assert!(failures.is_empty(), "scan must not fail: {failures:?}");
     assert!(violations.is_empty(), "detector fixtures must not read as violations: {violations:?}");
 }

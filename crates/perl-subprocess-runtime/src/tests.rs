@@ -175,6 +175,21 @@ fn test_resolve_command_invocation_fails_closed_on_expandable_percent_ref() {
     );
 }
 
+/// cmd.exe supplies `%__CD__%`, `%RANDOM%` and `%=C:%` itself, so they are
+/// substituted on the `/C` line even though no environment entry exists. The
+/// resolver must refuse them before spawn (#17437). No environment mutation is
+/// needed: either the name is absent (the cmd-supplied branch refuses it) or it
+/// is present (the environment branch refuses it).
+#[cfg(windows)]
+#[test]
+fn test_resolve_command_invocation_fails_closed_on_cmd_supplied_percent_refs() {
+    for arg in ["--label=%__CD__%", "--seed=%RANDOM%", "--drive=%=C:%", "--label=%cd%"] {
+        let result = resolve_command_invocation(r"C:\tools\wrapper.bat", &[arg]);
+        let err = perl_test_must::must_err_with(result, "cmd-supplied %NAME% must fail closed");
+        assert!(err.message.contains(arg), "error must name {arg:?}; got: {}", err.message);
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn test_resolve_command_invocation_preserves_executable_paths() {

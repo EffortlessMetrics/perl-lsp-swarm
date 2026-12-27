@@ -36,7 +36,7 @@ search alone could not establish it.
 | Disposition | Symbols | References |
 | --- | ---: | ---: |
 | `already_equivalent` | 2 | 0 |
-| `migration_only_entry_point` | 0 | 28 |
+| `migration_only_entry_point` | 0 | 29 |
 | `unique_and_required` | 9 | 0 |
 | `unique_but_invalid_or_obsolete` | 1 | 0 |
 | `unused` | 2 | 4 |
@@ -99,6 +99,7 @@ inventory's own artifacts. An unexplained reference fails the task.
 | `policy/activation-overrides.toml` | `policy` | `migration_only_entry_point` | #8890 | The override row is deleted when the crate is deleted; `cargo xtask activation validate` fails closed on a row naming a crate with no `crates/<name>/Cargo.toml`, so a stale row cannot survive the removal silently. | The #9204 override ledger row that introduces the `compatibility_shim` classification, because no activation derivation rule settles a private, currently-unconsumed adapter crate. It cites this ledger and crates/perl-tree-sitter-compat/Cargo.toml's `publish = false` as its authorities and records zero consumers, matching the zero-Cargo-dependent finding here. |
 | `policy/repository-topology.toml` | `policy` | `migration_only_entry_point` | #8890 | The package row is removed when the crate is deleted; #7400 owns the placement question until then. | Ownership authority row recording placement as pending with migration owner #7400 and a private workspace publish disposition. |
 | `policy/ripr-suppressions.toml` | `policy` | `migration_only_entry_point` | #8890 | The suppression is deleted when the crate is deleted, or earlier if a production entrypoint consumes it. | Suppresses reachability analysis on the grounds that the crate is not wired into any production binary. That stated removal criterion is independent evidence for the zero-consumer finding. |
+| `scripts/ci/queue_product_run.py` | `tooling` | `migration_only_entry_point` | #8890 | The package's DEEP_STACK entry is removed when the crate is deleted. | Names the package's adapter test among the merge-queue harnesses that need a deeper stack in an unoptimized build. It runs the test by name; it does not depend on the crate. |
 | `xtask/src/main.rs` | `tooling` | `migration_only_entry_point` | #8890 | The compat-inventory subcommand is removed when the crate it inventories is deleted. | Registers the `cargo xtask compat-inventory` subcommand that maintains this ledger. |
 | `xtask/src/tasks/check_agent_context.rs` | `tooling` | `migration_only_entry_point` | #8890 | The package name is dropped from the tracked-context list when the crate is deleted. | Names the package in an agent-context coverage list. Operates on the package by name; it does not depend on the crate. |
 | `xtask/src/tasks/compat_inventory.rs` | `tooling` | `migration_only_entry_point` | #8890 | Deleted with the crate it inventories, once #8889 and #8890 have consumed the ledger. | The inventory generator and validator itself. It names the package as data, not as a dependency. |

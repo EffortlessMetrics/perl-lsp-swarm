@@ -1701,6 +1701,116 @@ fn e2e_did_open_publishes_active_document_ready_after_index_commit()
     Ok(())
 }
 
+/// Second route to the ux_scenario_22 race (#3095): `initialized` starts the
+/// workspace scan, then sends the index-ready notification. If the scan thread
+/// has committed some files by then, "the index has symbols" must not mark it
+/// Ready while the scan is still claimed.
+#[cfg(feature = "workspace")]
+#[test]
+fn index_ready_notification_does_not_mark_index_ready_while_workspace_scan_is_claimed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = |claim_scan: bool| -> Result<LspServer, Box<dyn std::error::Error>> {
+        let (server, _output) = make_server_with_capture();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file:///scan_claimed_notification/".to_string(),
+            ),
+        );
+        if claim_scan {
+            server.test_simulate_indexing_start();
+        }
+        // Stands in for a file the scan thread has already committed.
+        server.did_open(json!({
+            "textDocument": {
+                "uri": "file:///scan_claimed_notification/Base.pm",
+                "languageId": "perl",
+                "version": 1,
+                "text": "package Base;\nsub shared { 1 }\n1;\n"
+            }
+        }))?;
+        Ok(server)
+    };
+    let is_ready = |server: &LspServer| {
+        server
+            .coordinator()
+            .is_some_and(|coordinator| matches!(coordinator.state(), IndexState::Ready { .. }))
+    };
+
+    // Control: with no scan claimed, an index that has symbols is Ready.
+    let unclaimed = setup(false)?;
+    unclaimed.send_index_ready_notification()?;
+    assert!(is_ready(&unclaimed), "an indexed workspace with no scan claimed must be Ready");
+
+    // A claimed scan owns the Ready transition.
+    let scanning = setup(true)?;
+    assert!(
+        scanning.coordinator().is_some_and(|c| c.index().symbol_count() > 0),
+        "the open file must reach the index"
+    );
+    scanning.send_index_ready_notification()?;
+    assert!(
+        !is_ready(&scanning),
+        "the index-ready notification must not mark the index Ready while a workspace scan is claimed"
+    );
+
+    scanning.test_simulate_indexing_complete();
+    assert!(is_ready(&scanning));
+    Ok(())
+}
+
+/// ux_scenario_22 race (#3095): `initialized` claims the workspace scan slot
+/// before the scan thread moves the coordinator out of `Building { Idle }`.
+/// A `didOpen` index commit landing in that gap must not mark a one-file
+/// index Ready, or references and imported-function signature help skip the
+/// readiness wait and answer from the open file alone.
+#[cfg(feature = "workspace")]
+#[test]
+fn did_open_does_not_mark_index_ready_while_workspace_scan_is_claimed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let open = |server: &LspServer| {
+        server.did_open(json!({
+            "textDocument": {
+                "uri": "file:///scan_claimed/Base.pm",
+                "languageId": "perl",
+                "version": 1,
+                "text": "package Base;\nsub shared { 1 }\n1;\n"
+            }
+        }))
+    };
+    let is_ready = |server: &LspServer| {
+        server
+            .coordinator()
+            .is_some_and(|coordinator| matches!(coordinator.state(), IndexState::Ready { .. }))
+    };
+
+    // Control: with no scan claimed (single-file mode, eager indexing off),
+    // the first opened file still makes the index Ready.
+    let single_file = LspServer::new();
+    assert!(!is_ready(&single_file), "a new server starts Building");
+    open(&single_file)?;
+    assert!(is_ready(&single_file), "first open file must still promote an unscanned index");
+
+    // A claimed scan owns the Ready transition.
+    let scanning = LspServer::new();
+    scanning.test_simulate_indexing_start();
+    open(&scanning)?;
+    assert!(
+        !is_ready(&scanning),
+        "didOpen must not mark the index Ready while a workspace scan is claimed"
+    );
+    assert!(
+        scanning
+            .coordinator()
+            .is_some_and(|c| !c.index().file_symbols("file:///scan_claimed/Base.pm").is_empty()),
+        "the open file must still reach the index"
+    );
+
+    // When the scan finishes, it makes the index Ready itself.
+    scanning.test_simulate_indexing_complete();
+    assert!(is_ready(&scanning));
+    Ok(())
+}
+
 /// didClose must clear diagnostics using the client-provided URI string.
 ///
 /// This preserves exact URI identity for clients that key diagnostics by
@@ -4068,4 +4178,104 @@ fn saving_finishes_while_files_are_reindexed_and_diagnosed()
         true
     });
     assert_answers_during_index_updates(&server, 1_000, vec![save, diagnose])
+}
+
+/// Regression (#10332): when many open files change at once, the index must be
+/// usable again as soon as every one of them is indexed, and not before.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+#[test]
+fn a_burst_of_fifty_open_files_ends_with_a_complete_index() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::workspace_index::{DegradationReason, IndexPhase, IndexState};
+
+    let uri = |file: usize| format!("file:///burst/File{file}.pm");
+    let source = |file: usize, version: i32| {
+        format!("package File{file};\nsub added_{file}_in_{version} {{ 1 }}\n1;\n")
+    };
+    let is_storm = |state: IndexState| {
+        matches!(state, IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. })
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Before {
+        /// The first scan of the workspace has finished.
+        Ready,
+        /// The first scan of the workspace is still running.
+        Scanning,
+        /// No workspace folder, so nothing will ever scan.
+        NoScan,
+    }
+
+    for before in [Before::Ready, Before::Scanning, Before::NoScan] {
+        let server = LspServer::new();
+        let coordinator = server.coordinator().ok_or("workspace index")?;
+        match before {
+            Before::Ready => coordinator.transition_to_ready(0, 0),
+            Before::Scanning => {
+                server.indexing_in_progress.store(true, Ordering::SeqCst);
+                coordinator.transition_to_scanning();
+            }
+            Before::NoScan => {}
+        }
+        // One background thread, held back, so that all index updates queue up.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()?;
+        let _entered = runtime.enter();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+
+        for file in 0..50 {
+            server.did_open(json!({ "textDocument": {
+                "uri": uri(file), "languageId": "perl", "version": 1, "text": source(file, 1)
+            }}))?;
+        }
+        assert!(is_storm(coordinator.state()), "fifty waiting files are a parse storm");
+        let last_version = if before == Before::NoScan { 1 } else { 2 };
+        if last_version == 2 {
+            // A second burst starts before the first one is indexed.
+            for file in 0..50 {
+                server.handle_did_change(Some(json!({
+                    "textDocument": { "uri": uri(file), "version": 2 },
+                    "contentChanges": [{ "text": source(file, 2) }]
+                })))?;
+            }
+            assert!(is_storm(coordinator.state()), "the second burst keeps the storm open");
+        }
+
+        release.send(())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while is_storm(coordinator.state()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        for file in 0..50 {
+            assert!(
+                coordinator
+                    .index()
+                    .file_symbols(&uri(file))
+                    .iter()
+                    .any(|symbol| symbol.name == format!("added_{file}_in_{last_version}")),
+                "file {file} must be indexed before the index leaves the storm"
+            );
+        }
+        let state = coordinator.state();
+        if before == Before::Scanning {
+            assert!(
+                matches!(state, IndexState::Building { phase: IndexPhase::Scanning, .. }),
+                "only the scan may declare the index complete; got {state:?}"
+            );
+        } else {
+            // Without a scan, the last file marks the index Ready just after
+            // it ends the storm.
+            while !matches!(coordinator.state(), IndexState::Ready { .. })
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+        }
+    }
+    Ok(())
 }

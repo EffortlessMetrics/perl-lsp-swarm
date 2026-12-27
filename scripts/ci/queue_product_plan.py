@@ -200,7 +200,12 @@ CONTEXTS = {
 }
 HELPERS = {("perl-ast", "helpers"), ("perl-parser", "test_utils"), ("perl-parser", "prop_test_utils")}
 UX = "perl-lsp-ux-tests"
-UX_DEEP = {"ux_package_scope_references", "ux_reference_declarations", "ux_scenario_18_real_repo_perf"}
+UX_DEEP = {
+    "ux_cold_references_first_ask",
+    "ux_package_scope_references",
+    "ux_reference_declarations",
+    "ux_scenario_18_real_repo_perf",
+}
 OUTSIDE_DEFAULT = {
     ("perllsp", "powershell_completion"): "Windows",
     ("perl-lsp-rs", "hash_in_string_latency_receipt"): "manual latency #19206",
@@ -215,7 +220,10 @@ OUTSIDE_DEFAULT = {
     **{
         ("perl-workspace", n): "memory-profiling" for n in ("memory_leak_regression", "memory_profiling_test")
     },
-    **{(UX, n): "ux-tests-full" for n in UX_DEEP},
+    **{(UX, n): "ux-tests-full" for n in UX_DEEP - {"ux_cold_references_first_ask"}},
+    # #18946 adds it. Needs a perllsp built with expose_lsp_test_api, named by
+    # PERL_LSP_BIN, so it runs by hand only.
+    (UX, "ux_cold_references_first_ask"): "cold-index-proof",
 }
 
 
@@ -689,6 +697,28 @@ def plan(ws, scope, portfolio, covered=frozenset()):
                 "clippy::unwrap_used",
                 "-D",
                 "clippy::expect_used",
+            ],
+        )
+
+    if "perl-parser" in owners:
+        # Live-site half of collapsible_if_occupancy (#12732). The suite scans
+        # for allow attributes, so every remaining site reaches this denial.
+        add(
+            "lint:collapsible-if",
+            "lint",
+            [
+                "clippy",
+                "--locked",
+                "--all-targets",
+                "--no-deps",
+                "-p",
+                "perl-parser",
+                "--features",
+                "incremental",
+                "--",
+                *(arg for group in ("warnings", "clippy::all", "clippy::restriction") for arg in ("-A", group)),
+                "-D",
+                "clippy::collapsible_if",
             ],
         )
 
