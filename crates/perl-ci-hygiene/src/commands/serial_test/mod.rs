@@ -49,6 +49,9 @@ use perl_ci_hygiene::walk_rs_files;
 
 use crate::{NC, RED, YELLOW};
 
+mod workspace;
+use workspace::Source;
+
 const DEFAULT_REGISTRY: &str = "ci/serial_test_identities.json";
 const SIGNAL_VOCABULARY: [&str; 3] = ["cwd", "env_remove", "env_set"];
 
@@ -623,10 +626,11 @@ struct ParsedRustFile {
     syntax: syn::File,
 }
 
-fn parse_rust_file(repo_root: &Path, path: &Path) -> Result<Option<ParsedRustFile>> {
-    let source = std::fs::read_to_string(path)
-        .map_err(|err| eyre!("reading Rust source {:?}: {err}", path))?;
-    let syntax = match syn::parse_file(&source) {
+fn parse_rust_file(repo_root: &Path, file: &Source) -> Result<Option<ParsedRustFile>> {
+    let path = &file.path;
+    let source =
+        file.text.as_ref().map_err(|err| eyre!("reading Rust source {:?}: {err}", path))?;
+    let syntax = match syn::parse_file(source) {
         Ok(syntax) => syntax,
         Err(_) if is_nested_test_payload(path) => {
             // Repositories commonly keep non-Rust fixture payloads or unused
@@ -762,8 +766,8 @@ impl ScanContext<'_> {
             return;
         }
         self.files_seen.insert(index);
-        let items = self.parsed[index].syntax.items.clone();
-        self.scan_scope(index, &items, &[], module_directory, ancestors);
+        let items = &self.parsed[index].syntax.items;
+        self.scan_scope(index, items, &[], module_directory, ancestors);
     }
 }
 
@@ -790,30 +794,56 @@ fn complete_serial_site_inventory(repo_root: &Path) -> Result<Vec<SerialSiteIden
     Ok(complete_serial_site_inventories(repo_root)?.0)
 }
 
-fn complete_serial_site_inventories(
-    repo_root: &Path,
-) -> Result<(Vec<SerialSiteIdentity>, Vec<SerialSiteIdentity>)> {
-    // Keep the established unguarded inventory API while exposing guarded
-    // direct mutations to the registry contract.
+/// A `Path::join` that resets the module directory can bind one root's imports
+/// to another root's tests. Run the original walk in that case. A relative
+/// path can only leave the directory via parent components. The scheduler
+/// handles the Windows prefixes where joining normalizes those components.
+fn may_reset_directory(items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        let Item::Mod(m) = item else { return false };
+        if let Some((_, inline)) = &m.content {
+            return may_reset_directory(inline);
+        }
+        explicit_module_path(m).is_some_and(|p| {
+            p.has_root() || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
+        })
+    })
+}
+
+#[derive(Default)]
+struct Sites {
+    unguarded: Vec<SerialSiteIdentity>,
+    guarded: Vec<SerialSiteIdentity>,
+}
+
+fn parse_files(repo_root: &Path, files: &[Source]) -> Result<Vec<ParsedRustFile>> {
     let mut parsed = Vec::new();
-    for path in walk_workspace_rust_files(repo_root) {
-        if let Some(file) = parse_rust_file(repo_root, &path)? {
+    for source in files {
+        if let Some(file) = parse_rust_file(repo_root, source)? {
             parsed.push(file);
         }
     }
+    Ok(parsed)
+}
+
+fn scan_paths(repo_root: &Path, files: &[Source]) -> Result<Sites> {
+    Ok(scan_parsed(&parse_files(repo_root, files)?))
+}
+
+fn scan_parsed(parsed: &[ParsedRustFile]) -> Sites {
     let known = parsed
         .iter()
         .enumerate()
         .map(|(index, file)| (file.path.clone(), index))
         .collect::<BTreeMap<_, _>>();
     let mut children = BTreeSet::new();
-    for file in &parsed {
+    for file in parsed {
         if let Some(directory) = file.path.parent() {
             collect_external_children(&file.syntax.items, directory, &known, &mut children);
         }
     }
     let mut scan = ScanContext {
-        parsed: &parsed,
+        parsed,
         known: &known,
         visited: BTreeSet::new(),
         files_seen: BTreeSet::new(),
@@ -834,12 +864,24 @@ fn complete_serial_site_inventories(
             scan.scan_file(index, directory, &[]);
         }
     }
+
+    Sites { unguarded: scan.sites, guarded: scan.serialized_sites }
+}
+
+type Inventory = (Vec<SerialSiteIdentity>, Vec<SerialSiteIdentity>);
+
+fn complete_serial_site_inventories(repo_root: &Path) -> Result<Inventory> {
+    let files = workspace::read(repo_root);
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    Ok(classify(workspace::scan(repo_root, &files, workers)?))
+}
+
+fn classify(scan: Sites) -> Inventory {
     // Keep the guard classification attached to each site while preserving its
     // fully-qualified identity.  Inline-module identity must not change when a
     // sibling is added, removed, or changes guard status.
-    let mut all_sites = scan.sites.into_iter().map(|site| (site, false)).collect::<Vec<_>>();
-    all_sites.extend(scan.serialized_sites.into_iter().map(|site| (site, true)));
-    let mut classified = all_sites;
+    let mut classified = scan.unguarded.into_iter().map(|site| (site, false)).collect::<Vec<_>>();
+    classified.extend(scan.guarded.into_iter().map(|site| (site, true)));
     classified.sort_by(|(left, _), (right, _)| left.cmp(right));
     classified.dedup_by(|(left, _), (right, _)| left == right);
     let mut unguarded = Vec::new();
@@ -851,7 +893,7 @@ fn complete_serial_site_inventories(
             unguarded.push(site);
         }
     }
-    Ok((unguarded, serialized))
+    (unguarded, serialized)
 }
 
 /// Emit the current parallel-unsafe inventory as JSON. This is the measurement
@@ -1266,6 +1308,8 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    mod workspace;
 
     struct TempRepo {
         path: PathBuf,
