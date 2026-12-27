@@ -7,11 +7,14 @@
 //! AST preserves exactly. Canonical call facts tracked by
 //! EffortlessMetrics/perl-lsp#10130 and #10138 replace this bounded layer.
 
+use std::cell::LazyCell;
 use std::collections::HashSet;
 
 use perl_parser_core::ast::{Node, NodeKind};
 use perl_position_tracking::{WirePosition as Position, WireRange as Range};
+use perl_semantic_analyzer::analysis::import_extractor::ImportExtractor;
 use perl_semantic_analyzer::declaration::get_node_children;
+use perl_semantic_facts::{FileId, ImportKind, ImportSymbols};
 use serde_json::{Value, json};
 
 use super::impl_inlay_hints::{self, InlayHint, InlayHintKind};
@@ -115,12 +118,18 @@ pub fn parameter_hints_with_resolver(
     let mut output_function_args = HashSet::new();
     let mut user_say_subs = false;
     let mut declared_barewords = HashSet::new();
+    let mut opened_handles = HashSet::new();
 
     walk_ast(ast, &mut |node| match &node.kind {
         NodeKind::FunctionCall { name, args } if output_builtin(name).is_some() => {
             for arg in args {
                 let (line, character) = to_pos16(arg.location.start);
                 output_function_args.insert((line, character, name.clone()));
+            }
+        }
+        NodeKind::FunctionCall { name, args } => {
+            if let Some(handle) = opened_bareword(name, args) {
+                opened_handles.insert(handle.to_string());
             }
         }
         NodeKind::Subroutine { name: Some(name), .. } => {
@@ -168,6 +177,12 @@ pub fn parameter_hints_with_resolver(
         !output_function_args.contains(&(line as u32, character as u32, function_name.to_string()))
     });
 
+    // Lowering the file is only needed when a bareword object must be judged.
+    let imports = LazyCell::new(|| ImportedBarewords::collect(ast));
+    let may_be_imported = |name: &str| {
+        imports.names.contains(name) || (imports.unlisted && !opened_handles.contains(name))
+    };
+
     walk_ast(ast, &mut |node| match &node.kind {
         NodeKind::IndirectCall { method, object, args } => {
             let Some(kind) = output_builtin(method) else {
@@ -178,7 +193,7 @@ pub fn parameter_hints_with_resolver(
             if kind == OutputBuiltin::Say && !is_core_qualified(method) && user_say_subs {
                 return;
             }
-            if !object_is_proven_handle(object, args, &declared_barewords) {
+            if !object_is_proven_handle(object, args, &declared_barewords, &may_be_imported) {
                 return;
             }
 
@@ -226,11 +241,76 @@ fn output_builtin(name: &str) -> Option<OutputBuiltin> {
     }
 }
 
+/// Barewords that this file's imports may have made subroutine names, so that
+/// `print Dumper $x;` prints a call result instead of writing to a handle.
+struct ImportedBarewords {
+    /// Names listed in an import list.
+    names: HashSet<String>,
+    /// Some import can add names this file does not list: default exports
+    /// (`use Data::Dumper;`), tags (`qw(:constants)`), patterns or variables.
+    unlisted: bool,
+}
+
+impl ImportedBarewords {
+    fn collect(ast: &Node) -> Self {
+        let mut imports = Self { names: HashSet::new(), unlisted: false };
+        for spec in ImportExtractor::extract(ast, FileId(0)) {
+            // A `require` without an `import` call imports nothing. Lowercase
+            // modules are pragmas, except that `use if` can load any module.
+            if matches!(spec.kind, ImportKind::Require | ImportKind::DynamicRequire)
+                || (spec.module != "if"
+                    && !spec.module.starts_with(|c: char| c.is_ascii_uppercase()))
+            {
+                continue;
+            }
+            // `ImportSymbols::None` is not proof of an empty list: extra spaces
+            // after `use` and unrecognized options are reported the same way.
+            let ImportSymbols::Explicit(listed) = spec.symbols else {
+                imports.unlisted = true;
+                continue;
+            };
+            for symbol in listed {
+                if symbol.starts_with(['$', '@', '%', '*']) {
+                    continue;
+                }
+                let name = symbol.strip_prefix('&').unwrap_or(&symbol);
+                if spec.module != "if" && is_identifier(name) {
+                    imports.names.insert(name.to_string());
+                } else {
+                    imports.unlisted = true;
+                }
+            }
+        }
+        imports
+    }
+}
+
+/// The bareword handle that `open FH, ...` or `open(FH, ...)` creates.
+fn opened_bareword<'a>(function: &str, args: &'a [Node]) -> Option<&'a str> {
+    if !matches!(function, "open" | "sysopen" | "socket" | "accept") {
+        return None;
+    }
+    let first = args.first()?;
+    let handle = match &first.kind {
+        NodeKind::ArrayLiteral { elements } => elements.first()?,
+        _ => first,
+    };
+    match &handle.kind {
+        NodeKind::Identifier { name } => Some(name),
+        _ => None,
+    }
+}
+
 /// The parser also builds `IndirectCall` for ordinary values that are not
 /// handles: a constant (`print USAGE;`, `print PI * 2;`) or a binary
 /// expression split at `*`, `+`, `-` or `%` (`print $a % $b;`). Admit the
 /// object as a handle only when nothing in the file says otherwise.
-fn object_is_proven_handle(object: &Node, args: &[Node], declared: &HashSet<String>) -> bool {
+fn object_is_proven_handle(
+    object: &Node,
+    args: &[Node],
+    declared: &HashSet<String>,
+    may_be_imported: &impl Fn(&str) -> bool,
+) -> bool {
     match &object.kind {
         // `print {$fh} ...` and the standard handles are handles whatever follows.
         NodeKind::Block { .. } => return true,
@@ -244,8 +324,11 @@ fn object_is_proven_handle(object: &Node, args: &[Node], declared: &HashSet<Stri
     }
     match &object.kind {
         // A bare word with no list may be a constant from another module
-        // (`print INT_MAX;`); a word declared here is not a handle.
-        NodeKind::Identifier { name } => !args.is_empty() && !declared.contains(name),
+        // (`print INT_MAX;`); a word declared here, or possibly imported
+        // (`print Dumper $x;`), is not a handle.
+        NodeKind::Identifier { name } => {
+            !args.is_empty() && !declared.contains(name) && !may_be_imported(name)
+        }
         _ => true,
     }
 }

@@ -226,3 +226,55 @@ fn block_handle_keeps_its_role_before_a_hash_dereference() -> TestResult {
     assert_eq!(positions_for_label(&hints, "filehandle:"), vec![(0, 6)], "{hints:#?}");
     Ok(())
 }
+
+#[test]
+fn possibly_imported_subs_do_not_become_filehandles() -> TestResult {
+    // Perl calls the imported sub in each case and prints its result.
+    for source in [
+        r#"use Data::Dumper; print Dumper $x;"#,
+        r#"use Data::Dumper; print Dumper \%h;"#,
+        r#"use Data::Dumper; print Dumper [ $a, $b ];"#,
+        r#"use Data::Dumper; print Dumper ($x);"#,
+        r#"use Data::Dumper 2.1; print Dumper $x;"#,
+        r#"use    Data::Dumper; print Dumper $x;"#,
+        r#"use Data::Dumper qw(Dumper); print Dumper $x;"#,
+        r#"use My::Format '&Render'; print Render $x;"#,
+        r#"use Term::ANSIColor qw(:constants); print BOLD "x";"#,
+        r#"use POSIX qw(floor /^W/); print WEXITSTATUS $x;"#,
+        r#"use if $debug, 'Data::Dumper'; print Dumper $x;"#,
+        r#"use My::Format qw(OUT); open(OUT, ">", "f"); print OUT $x;"#,
+    ] {
+        let ast = ast_for(source)?;
+        let hints = parameter_hints(&ast, &offset_position, None);
+        let object = source.find("print ").ok_or("print not in source")? as u64 + 6;
+        assert!(
+            !positions_for_label(&hints, "filehandle:").contains(&(0, object)),
+            "{source:?} prints a call result, not to a handle: {hints:#?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn imports_that_cannot_define_the_handle_keep_its_role() -> TestResult {
+    for source in [
+        r#"use strict; use warnings; print FH $line;"#,
+        r#"use POSIX qw(floor); print FH $line;"#,
+        r#"require Data::Dumper; print FH $line;"#,
+        // The file opens the handle, so a default export is not in question.
+        r#"use Data::Dumper; open(FH, ">", "f"); print FH $line;"#,
+        r#"use Data::Dumper; open FH, ">", "f"; print FH $line;"#,
+        r#"use Data::Dumper; print STDERR $line;"#,
+        r#"use Data::Dumper; print $fh $line;"#,
+        r#"use Data::Dumper; print {$fh} Dumper($x);"#,
+    ] {
+        let ast = ast_for(source)?;
+        let hints = parameter_hints(&ast, &offset_position, None);
+        let object = source.find("print ").ok_or("print not in source")? as u64 + 6;
+        assert!(
+            positions_for_label(&hints, "filehandle:").contains(&(0, object)),
+            "{source:?} prints to an explicit handle: {hints:#?}"
+        );
+    }
+    Ok(())
+}
