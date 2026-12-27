@@ -909,18 +909,24 @@ This is free software.
     );
     assert!(symbols.is_some(), "Should provide document symbols");
 
-    if let Some(syms) = symbols.as_ref().and_then(|s| s.as_array()) {
-        // Should include both code symbols and POD sections
+    // Subs and POD headings nest under their package root (#18111, #18769),
+    // so the methods are looked up among the package's children.
+    let syms = symbols.as_ref().and_then(|s| s.as_array()).cloned().unwrap_or_default();
+    let package = syms.iter().find(|s| s["name"] == "MyModule");
+    assert!(package.is_some(), "Should find the MyModule package root: {syms:?}");
+    let children = package.and_then(|p| p["children"].as_array()).cloned().unwrap_or_default();
+    for method in ["new", "process"] {
         assert!(
-            syms.iter().any(|s| {
-                s.get("name")
-                    .and_then(|n| n.as_str())
-                    .map(|n| n == "new" || n == "process")
-                    .unwrap_or(false)
-            }),
-            "Should find method symbols"
+            children
+                .iter()
+                .any(|c| c["name"] == method && matches!(c["kind"].as_u64(), Some(6 | 12))),
+            "Should find method symbol {method} under MyModule: {children:?}"
         );
     }
+    assert!(
+        children.iter().any(|c| c["name"] == "METHODS"),
+        "Should find the METHODS POD section under MyModule: {children:?}"
+    );
 }
 
 #[test]
