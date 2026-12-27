@@ -536,7 +536,7 @@ jobs:
     outputs:
       manifest_sha256: ${{ steps.bind.outputs.manifest_sha256 }}
       candidate_run_id: ${{ steps.bind.outputs.candidate_run_id }}
-      qualification: ${{ steps.bind.outputs.qualification }}
+      qualification: ${{ steps.bind.outputs.qualification || steps.absent.outputs.qualification }}
 
     steps:
       - name: Checkout
@@ -573,10 +573,12 @@ jobs:
           python3 scripts/ci/release_private_producer.py inspect-source-context \
             --directory source-context --digest "$CONTEXT_DIGEST" \
             --repository "$GITHUB_REPOSITORY" --run-id "$CONTEXT_RUN_ID" \
-            --artifact-name "$CONTEXT_ARTIFACT_NAME" --output context-outputs.txt
+            --artifact-name "$CONTEXT_ARTIFACT_NAME" --output context-outputs.txt \
+            --absent-observation private-producer.json
           cat context-outputs.txt >> "$GITHUB_OUTPUT"
 
       - name: Checkout declared frozen source read-only
+        if: ${{ steps.context.outputs.context_state == 'present' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.context.outputs.frozen_sha }}
@@ -585,6 +587,7 @@ jobs:
           persist-credentials: false
 
       - name: Checkout declared prepared source read-only
+        if: ${{ steps.context.outputs.context_state == 'present' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.context.outputs.prepared_sha }}
@@ -598,8 +601,16 @@ jobs:
           name: release-terminal-candidate-${{ inputs.transaction_id }}-${{ github.run_attempt }}
           path: candidate
 
+      - name: Record absent source context as not proven
+        id: absent
+        if: ${{ steps.context.outputs.context_state == 'absent' }}
+        run: |
+          set -euo pipefail
+          printf 'qualification=not_proven\n' >> "$GITHUB_OUTPUT"
+
       - name: Bind and seal terminal candidate authority
         id: bind
+        if: ${{ steps.context.outputs.context_state == 'present' }}
         env:
           SOURCE_SHA: ${{ github.sha }}
           TAG: ${{ needs.release-metadata.outputs.tag }}

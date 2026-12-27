@@ -32,6 +32,17 @@ class PrivateGraphTests(unittest.TestCase):
             ('  candidate:\n', '  candidate:\n    environment: publisher\n'),
             ('  candidate:\n', '  candidate:\n    permissions:\n      id-token: write\n'),
             ('if [ "$FAIL_BEFORE_PUBLISH" = true ]; then', 'if false; then'),
+            # Absent source context: checkouts and the producer stay gated on a
+            # validated context, and absence can only record not_proven.
+            ("      - name: Checkout declared frozen source read-only\n        if: ${{ steps.context.outputs.context_state == 'present' }}\n",
+             "      - name: Checkout declared frozen source read-only\n"),
+            ("        id: bind\n        if: ${{ steps.context.outputs.context_state == 'present' }}\n",
+             "        id: bind\n        if: ${{ always() }}\n"),
+            ("if: ${{ steps.context.outputs.context_state == 'absent' }}",
+             "if: ${{ steps.context.outputs.context_state != 'present' }}"),
+            ("          printf 'qualification=not_proven\\n' >> \"$GITHUB_OUTPUT\"\n\n      - name: Bind",
+             "          printf 'qualification=satisfied\\n' >> \"$GITHUB_OUTPUT\"\n\n      - name: Bind"),
+            ('--absent-observation private-producer.json', '--absent-observation /dev/null'),
         ]
         for original, replacement in controls:
             if original not in source:

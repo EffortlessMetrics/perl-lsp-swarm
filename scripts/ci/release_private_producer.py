@@ -161,19 +161,46 @@ def observe(candidate, source_sha, expected_sha, planned_tag, transaction_id,
         }
 
 
+def inspect_source_context(directory, digest, repository, run_id, artifact_name, output, absent_observation):
+    """Classify the dispatch's source context before any checkout.
+
+    All three identity fields empty is the default dispatch: record a typed
+    NOT_PROVEN observation and emit no checkout refs. One or two empty fields
+    is malformed and refuses; a complete identity is validated in full.
+    """
+    fields = (digest, run_id, artifact_name)
+    if all(field == "" for field in fields):
+        absent_observation.write_bytes(private.terminal.canonical({
+            "schema_version": "private_source_context_absence.v1",
+            "qualification": "not_proven",
+            "reason": "source_context_absent",
+            "repository": repository,
+        }))
+        output.write_text("context_state=absent\n", encoding="utf-8")
+        return 0
+    if any(field == "" for field in fields):
+        raise private.admission.AdmissionError("partial source context identity")
+    if not run_id.isascii() or not run_id.isdigit() or run_id.startswith("0"):
+        raise private.admission.AdmissionError("source context run id is not a positive integer")
+    context, _ = source_context(directory, digest, repository, int(run_id), artifact_name)
+    output.write_text("context_state=present\nfrozen_sha=" + context["frozen_sha"]
+                      + "\nprepared_sha=" + context["prepared_sha"] + "\n", encoding="utf-8")
+    return 0
+
+
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "inspect-source-context":
         parser = argparse.ArgumentParser(description="Validate unqualified read-only acquisition context")
         parser.add_argument("--directory", type=Path, required=True)
         parser.add_argument("--digest", required=True)
         parser.add_argument("--repository", required=True)
-        parser.add_argument("--run-id", type=int, required=True)
+        parser.add_argument("--run-id", required=True)
         parser.add_argument("--artifact-name", required=True)
         parser.add_argument("--output", type=Path, required=True)
+        parser.add_argument("--absent-observation", type=Path, required=True)
         args = parser.parse_args(sys.argv[2:])
-        context, _ = source_context(args.directory, args.digest, args.repository, args.run_id, args.artifact_name)
-        args.output.write_text("frozen_sha=" + context["frozen_sha"] + "\nprepared_sha=" + context["prepared_sha"] + "\n", encoding="utf-8")
-        return 0
+        return inspect_source_context(args.directory, args.digest, args.repository, args.run_id,
+                                      args.artifact_name, args.output, args.absent_observation)
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("candidate", "policy", "output", "context-directory", "frozen-root", "prepared-root"):
         parser.add_argument("--" + name, type=Path, required=True)
