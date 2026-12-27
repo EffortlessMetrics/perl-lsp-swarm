@@ -1,0 +1,12 @@
+project: product
+component: Language intelligence
+kind: Fixed
+body: >-
+  Find References and incoming calls on an exported function again include its
+  callers in files that are not open, whether they import it by name, through a
+  tag or by default (#19907).
+time: 2026-12-25T06:30:00Z
+custom:
+  Issue: "19907"
+  Slug: unopened-callers
+  Breaking: "no"

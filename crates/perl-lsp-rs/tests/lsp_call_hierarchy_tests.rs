@@ -1770,3 +1770,44 @@ sub caller {
 
     Ok(())
 }
+
+/// Callers in files that are not open must be found from the declaration of an
+/// exported function (#19907), using only what `prepareCallHierarchy` returned.
+#[test]
+fn test_imported_callers_in_unopened_files_are_found() -> TestResult {
+    let util_pm = "package Util2;\nuse parent 'Exporter';\nour @EXPORT_OK = qw( by_name );\nsub by_name { return 2 }\n1;\n";
+    let caller_pm = "package Caller;\nuse Util2 qw( by_name );\nsub run {\n    by_name();\n}\n1;\n";
+    // Another package's own function of the same name.
+    let other_pm = "package Other;\nsub by_name { return 3 }\nsub go { by_name() }\n1;\n";
+
+    let (mut harness, workspace) = LspHarness::with_workspace(&[
+        ("lib/Util2.pm", util_pm),
+        ("lib/Caller.pm", caller_pm),
+        ("lib/Other.pm", other_pm),
+    ])?;
+    let util_uri = workspace.uri("lib/Util2.pm");
+    harness.open(&util_uri, util_pm)?;
+    harness.barrier();
+    let cursor = json!({
+        "textDocument": { "uri": util_uri },
+        "position": { "line": 3, "character": 6 }
+    });
+
+    let mut params = cursor.clone();
+    params["context"] = json!({ "includeDeclaration": false });
+    let references = harness.request("textDocument/references", params)?;
+    let references = references.as_array().ok_or("references returned non-array")?;
+    assert_eq!(references.len(), 1, "expected only the imported call: {references:?}");
+    assert_eq!(references[0]["uri"], workspace.uri("lib/Caller.pm"));
+    assert_eq!(references[0]["range"]["start"]["line"], 3);
+
+    let items = harness.request("textDocument/prepareCallHierarchy", cursor)?;
+    assert_eq!(items[0]["selectionRange"]["start"], json!({ "line": 3, "character": 4 }));
+    let calls = harness.request("callHierarchy/incomingCalls", json!({ "item": items[0] }))?;
+    let calls = calls.as_array().ok_or("incomingCalls returned non-array")?;
+    assert_eq!(calls.len(), 1, "expected only the imported caller: {calls:?}");
+    assert_eq!(calls[0]["from"]["name"], "run");
+    assert_eq!(calls[0]["fromRanges"][0]["start"]["line"], 3);
+
+    Ok(())
+}

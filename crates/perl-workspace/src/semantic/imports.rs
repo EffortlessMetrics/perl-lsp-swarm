@@ -13,6 +13,7 @@
 //! then [`ImportExportIndex::add_file_imports`] /
 //! [`ImportExportIndex::add_module_exports`] to insert fresh ones.
 
+use crate::semantic::bare_imports::{BareImportFacts, ExportGaps, ImportSite};
 use perl_semantic_facts::{ExportSet, FileId, ImportSpec, UseLibFact};
 use std::collections::{HashMap, HashSet};
 
@@ -46,6 +47,14 @@ pub struct ImportExportIndex {
     /// Reverse mapping from file URI to `FileId` for use-lib entries,
     /// enabling [`remove_file_use_lib`](Self::remove_file_use_lib) by URI.
     use_lib_uri_to_id: HashMap<String, FileId>,
+
+    /// File → import statements by start offset, with the importing package.
+    import_sites_by_file: HashMap<FileId, HashMap<u32, ImportSite>>,
+
+    /// Module name → source URI → the parts of the module's export interface
+    /// that this file leaves unknown. Any file may assign to another package's
+    /// glob, so a gap never makes its file the owner of the module's export set.
+    export_gaps_by_module: HashMap<String, HashMap<String, ExportGaps>>,
 }
 
 impl ImportExportIndex {
@@ -79,6 +88,7 @@ impl ImportExportIndex {
             None => return,
         };
         self.imports_by_file.remove(&file_id);
+        self.import_sites_by_file.remove(&file_id);
     }
 
     /// Look up all import specs for a given file.
@@ -125,7 +135,7 @@ impl ImportExportIndex {
         self.exports_by_module.insert(module_name.to_string(), exports);
     }
 
-    /// Remove the export set that originated from the given file URI.
+    /// Remove the export facts that originated from the given file URI.
     ///
     /// This is the "remove" half of incremental re-indexing for exports.
     pub fn remove_module_exports(&mut self, source_uri: &str) {
@@ -146,11 +156,72 @@ impl ImportExportIndex {
             self.exports_by_module.remove(module);
             self.module_to_source_uri.remove(module);
         }
+        self.export_gaps_by_module.retain(|_, gaps_by_uri| {
+            gaps_by_uri.retain(|uri, _| !source_uris.contains(uri.as_str()));
+            !gaps_by_uri.is_empty()
+        });
     }
 
     /// Look up the export set for a given module name.
     pub fn get_exports_for_module(&self, module_name: &str) -> Option<&ExportSet> {
         self.exports_by_module.get(module_name)
+    }
+
+    // ── Bare-call attribution ──
+
+    /// Index the facts that attribute bare calls to imported functions.
+    ///
+    /// They share the lifetime of the file's imports and exports: the two
+    /// `remove_*` methods for those also remove these.
+    pub(crate) fn add_bare_import_facts(
+        &mut self,
+        source_uri: &str,
+        file_id: FileId,
+        facts: BareImportFacts,
+    ) {
+        self.import_sites_by_file.insert(file_id, facts.sites);
+        for (module, gaps) in facts.gaps {
+            self.export_gaps_by_module
+                .entry(module)
+                .or_default()
+                .insert(source_uri.to_string(), gaps);
+        }
+    }
+
+    /// Import specs of a file, each with its statement's site when known.
+    pub(crate) fn imports_with_sites(
+        &self,
+        source_uri: &str,
+    ) -> impl Iterator<Item = (&ImportSpec, Option<&ImportSite>)> {
+        let file_id = self.file_uri_to_id.get(source_uri);
+        let sites = file_id.and_then(|id| self.import_sites_by_file.get(id));
+        file_id.map(|id| self.get_imports_for_file(*id)).unwrap_or_default().iter().map(
+            move |spec| {
+                let site = spec.span_start_byte.and_then(|start| sites?.get(&start));
+                (spec, site)
+            },
+        )
+    }
+
+    /// The parts of a module's export interface that any file leaves unknown.
+    pub(crate) fn export_gaps_for_module(&self, module_name: &str) -> ExportGaps {
+        self.export_gaps_by_module
+            .get(module_name)
+            .into_iter()
+            .flat_map(HashMap::values)
+            .copied()
+            .fold(ExportGaps::default(), ExportGaps::union)
+    }
+
+    /// The files that contribute to a module's export interface.
+    pub(crate) fn export_source_uris(&self, module_name: &str) -> impl Iterator<Item = &str> {
+        let declaring = self.module_to_source_uri.get(module_name);
+        let with_gaps =
+            self.export_gaps_by_module.get(module_name).into_iter().flat_map(HashMap::keys);
+        declaring
+            .into_iter()
+            .chain(with_gaps.filter(move |uri| Some(*uri) != declaring))
+            .map(String::as_str)
     }
 
     // ── Diagnostic / count methods ──

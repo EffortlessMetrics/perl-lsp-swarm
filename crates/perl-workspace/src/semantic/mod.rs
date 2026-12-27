@@ -11,6 +11,9 @@
 /// Canonical `FileFactShard` population from semantic fact producers.
 pub mod facts;
 
+/// Attribution of bare function calls to the module they are imported from.
+pub(crate) mod bare_imports;
+
 /// Typed reference index for cross-file reference lookups.
 pub mod references;
 
