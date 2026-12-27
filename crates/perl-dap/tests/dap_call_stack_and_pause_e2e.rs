@@ -254,6 +254,39 @@ while (1) {
     session.finish()
 }
 
+/// The breakpoint is on the line that warns, so the warning names exactly the
+/// breakpoint's file and line. Only the two real arrivals there are stops.
+#[test]
+fn a_warning_from_a_breakpoint_line_is_not_a_second_hit() -> TestResult {
+    let source = "for my $n (1..2) {\n    warn 'tick';\n}\n";
+    let Some(mut session) = Session::launch(source, Some(2))? else { return Ok(()) };
+    for _ in 0..2 {
+        assert_eq!(session.stop_reason()?, "breakpoint");
+        assert_eq!(session.stack()?, stack_of(&[("main", "main.pl", 2)]));
+        session.control("continue")?;
+    }
+    // The reader reports events in output order, so the last warning has been
+    // handled once the end of the program is reported.
+    let mut warned = false;
+    loop {
+        let (message, _) = session.events.recv_timeout(timeout())?;
+        let DapMessage::Event { event, body, .. } = message else { continue };
+        match event.as_str() {
+            "output" => {
+                warned |= body
+                    .as_ref()
+                    .and_then(|body| body["output"].as_str())
+                    .is_some_and(|output| output.contains("tick at "));
+            }
+            "stopped" => return Err(format!("the warning was reported as a stop: {body:?}").into()),
+            "terminated" => break,
+            _ => {}
+        }
+    }
+    assert!(warned, "the last pass never warned");
+    session.finish()
+}
+
 /// perl5db drops an interrupt that arrives before it has read the resume
 /// command. A successful Pause must still stop the program, both at startup and
 /// right after Continue.
