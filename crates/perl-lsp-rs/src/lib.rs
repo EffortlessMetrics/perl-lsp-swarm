@@ -4,7 +4,9 @@
 //! and workspace state, and editor-facing language features. Parsing and
 //! semantic analysis are delegated to the workspace's native Perl engine.
 //!
-//! The public code-intelligence executable is `perllsp`. Debug Adapter Protocol
+//! This is the implementation library. To install or configure the language server,
+//! start with the product documentation at [`perllsp`](https://docs.rs/perllsp), which
+//! owns the public executable. Debug Adapter Protocol
 //! support is provided separately by the native `perl-dap` server. This crate
 //! does not re-export or activate an alternate DAP implementation.
 //!

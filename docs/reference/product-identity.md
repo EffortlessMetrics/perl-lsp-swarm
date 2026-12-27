@@ -16,6 +16,17 @@ cargo install perllsp --locked
 This installs the `perllsp` executable. The implementation library crate
 `perl-lsp-rs` is not the command to run.
 
+## Read the Cargo documentation
+
+The product's documentation on docs.rs is <https://docs.rs/perllsp>. Project badges and
+"read the docs" links for the language server point there. Link to
+<https://docs.rs/perl-lsp-rs> only when the subject is the Rust library API, and say so
+in the link text.
+
+[`crates/perllsp/README.md`](../../crates/perllsp/README.md) is the source of both the
+docs.rs landing page and the crates.io page. `cargo xtask check-version-sync` checks this
+routing against `server.documentation_url` in `policy/product-identity.toml`.
+
 ## Configure another editor
 
 ```bash
