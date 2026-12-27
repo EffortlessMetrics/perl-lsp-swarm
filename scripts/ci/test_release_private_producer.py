@@ -8,6 +8,7 @@ from unittest.mock import patch, Mock
 import unittest
 
 import release_private_producer as producer
+import release_source_sandbox as sandbox
 import test_release_private_candidate as fixture
 
 
@@ -91,6 +92,29 @@ class PrivateProducerTests(unittest.TestCase):
                 manifest["archives"] = []
                 fixture.refuses(call)
                 manifest["archives"] = [{"target": t} for t in targets]
+                # The #8576 sandbox executor: verdict on the host, the trusted
+                # publish helper, and cargo metadata confined (stubbed here;
+                # the container itself is covered by test_release_source_sandbox).
+                # The fixture roots are not git checkouts; check_source_root has
+                # its own tests in test_release_source_sandbox.
+                with patch.object(sandbox, "confined_cargo_metadata", return_value=metadata) as confined, \
+                        patch.object(sandbox, "check_source_root") as checked:
+                    executor = sandbox.source_executor("rust@sha256:" + "a" * 64)
+                    receipt = executor(captured, manifest, context, frozen_bytes, frozen_root, root)
+                    fixture.require(receipt["qualification"] == "not_proven", "sandbox receipt qualified")
+                    fixture.require(confined.call_count >= 1, "cargo metadata was not confined")
+                    fixture.require(checked.call_count == 2, "both source roots were not checked")
+                    helper_path = root / "scripts" / "publish-topo.py"
+                    honest_helper = helper_path.read_bytes()
+                    # A hostile prepared helper (which could end the verdict
+                    # process with success) is never executed by the executor.
+                    marker = root.parent / "hostile-helper-ran"
+                    helper_path.write_bytes(honest_helper + f"\nopen({str(marker)!r}, 'w').close()\n".encode())
+                    context["targets"] = ["wrong-target"]
+                    fixture.refuses(lambda: executor(captured, manifest, context, frozen_bytes, frozen_root, root))
+                    context["targets"] = targets
+                    fixture.require(not marker.exists(), "candidate publish helper ran in the verdict process")
+                    helper_path.write_bytes(honest_helper)
                 wrong = deepcopy(prepared)
                 wrong["frozen_product_sha"] = "c" * 40
                 topology_path.write_bytes(producer.private.terminal.canonical(wrong))
@@ -101,6 +125,13 @@ class PrivateProducerTests(unittest.TestCase):
         fixture.require(result['qualification'] == 'not_proven', 'unsigned bytes qualified')
         fixture.require(result['source_validation'] == 'not_proven', 'unadmitted source reported validated')
         noop = producer.observe(**dict(context, admitted_source_executor=lambda *args: None))
+        # An executor's root check runs before any host git call on the roots.
+        def refusing(*args):
+            raise AssertionError("executor ran")
+        refusing.check_roots = Mock(side_effect=producer.private.admission.AdmissionError("vetted"))
+        with patch.object(producer.private.topology, "git_head", side_effect=AssertionError("host git ran")):
+            fixture.refuses(lambda: producer.observe(**dict(context, admitted_source_executor=refusing)))
+        fixture.require(refusing.check_roots.call_count == 1, "roots were not vetted first")
         fixture.require(noop['source_validation'] == 'not_proven' and noop['qualification'] == 'not_proven',
                         'no-op executor upgraded a receipt')
         fixture.require(result['terminal_manifest_sha256'] == expected['terminal_manifest_sha256'],

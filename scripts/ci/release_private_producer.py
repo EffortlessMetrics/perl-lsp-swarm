@@ -126,6 +126,10 @@ def observe(candidate, source_sha, expected_sha, planned_tag, transaction_id,
         manifest = private.terminal.build_manifest(captured, source_sha, planned_tag)
         if manifest['release_topology_sha256'] != expected_topology_sha256:
             raise private.admission.AdmissionError("private producer topology digest mismatch")
+        # An admitted executor vets the roots before any host git call on them.
+        check_roots = getattr(admitted_source_executor, "check_roots", None)
+        if check_roots is not None:
+            check_roots(frozen_root, prepared_root)
         if private.topology.git_head(frozen_root) != context["frozen_sha"] or private.topology.git_head(prepared_root) != context["prepared_sha"]:
             raise private.admission.AdmissionError("declared source checkout mismatch")
         ancestry = subprocess.run(["git", "-C", str(prepared_root), "merge-base", "--is-ancestor",
