@@ -1732,6 +1732,11 @@ pub struct MethodCallSelector {
     /// A same-file answer for such a selector is never the enclosing sub,
     /// even when the sub's name coincides with the method.
     pub receiver_is_chain: bool,
+    /// Byte offset just past the receiver. The selector region starts at this
+    /// same offset, so a cursor here also touches the receiver: an answer
+    /// whose origin ends at or before it is the receiver's own declaration,
+    /// not the method's.
+    pub receiver_end: usize,
 }
 
 /// Which `->method` call — and selector region — the cursor sits on.
@@ -1743,7 +1748,10 @@ pub struct MethodCallSelector {
 /// regexes behind the #18110 guard find no identifier to capture, so the
 /// guard needs this AST answer). `None` for every other cursor inside the
 /// node — receiver spans, argument words, quoted literals — which must not
-/// inherit the call's selector identity.
+/// inherit the call's selector identity. The one shared offset is the boundary
+/// between receiver and arrow (`$product|->in_stock`): it is the arrow's first
+/// byte, so it returns the selector, and `receiver_end` lets a caller tell an
+/// answer for the receiver from one for the method.
 pub fn method_call_selector_at(
     ast: &Node,
     offset: usize,
@@ -1774,6 +1782,7 @@ pub fn method_call_selector_at(
     Some(MethodCallSelector {
         method: method.clone(),
         receiver_is_chain: matches!(&object.kind, NodeKind::MethodCall { .. }),
+        receiver_end: token_start,
     })
 }
 
@@ -3782,6 +3791,7 @@ mod method_receiver_resolution_tests {
             .ok_or("selector must classify the arrow bytes")?;
         assert_eq!(on_arrow.method, "total_cents");
         assert!(on_arrow.receiver_is_chain);
+        assert_eq!(on_arrow.receiver_end, arrow, "the receiver ends where the arrow starts");
 
         let on_receiver = method_call_selector_at(&ast, self_receiver, source);
         assert!(

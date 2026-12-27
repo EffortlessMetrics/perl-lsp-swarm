@@ -3055,10 +3055,21 @@ impl LspServer {
                             // resolves to another package skips this answer and
                             // lets the workspace tier look for its class's
                             // method.
+                            //
+                            // The verdict judges answers for the method only.
+                            // With the caret at the end of the receiver
+                            // (`$product|->in_stock`) the provider answers for
+                            // the receiver itself, and that declaration stands
+                            // whatever the receiver's class is.
+                            let answered_selector = ast_selector.as_ref().filter(|selector| {
+                                location_links.first().is_some_and(|link| {
+                                    link.origin_selection_range.1 > selector.receiver_end
+                                })
+                            });
                             match method_receiver_same_file_verdict(
                                 ast,
                                 offset,
-                                ast_selector.as_ref(),
+                                answered_selector,
                                 location_links.first().map(|link| link.target_selection_range.0),
                             ) {
                                 ReceiverSameFileVerdict::Keep => {

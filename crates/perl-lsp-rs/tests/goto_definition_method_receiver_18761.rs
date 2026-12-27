@@ -373,6 +373,63 @@ fn sub_param_receiver_refuses_on_token_and_on_arrow() -> TestResult {
     Ok(())
 }
 
+/// The caret at the end of an untyped receiver (`$product|->in_stock`), where
+/// editors put it at the end of the word, still answers the variable's own
+/// declaration: refusing the unknown method must not refuse the receiver.
+#[test]
+fn caret_at_end_of_untyped_receiver_resolves_the_variable() -> TestResult {
+    const SIGNATURE_PM: &str = r#"package Store::Shelf;
+use v5.36;
+
+sub in_stock {
+    return 0;
+}
+
+sub stock_item ($self, $product) {
+    return $product->in_stock;
+}
+
+1;
+"#;
+
+    let workspace = TempWorkspace::new()?;
+    workspace.write("lib/Store/Order.pm", ORDER_PM_LOCAL_IN_STOCK)?;
+    workspace.write("lib/Store/Shelf.pm", SIGNATURE_PM)?;
+
+    let mut harness = LspHarness::new();
+    harness.initialize_with_root(&workspace.root_uri, None)?;
+    open_files(
+        &mut harness,
+        &workspace,
+        &[("lib/Store/Order.pm", ORDER_PM_LOCAL_IN_STOCK), ("lib/Store/Shelf.pm", SIGNATURE_PM)],
+    )?;
+    wait_ready(&mut harness, &workspace, "add_item", "lib/Store/Order.pm")?;
+    wait_ready(&mut harness, &workspace, "stock_item", "lib/Store/Shelf.pm")?;
+
+    for (relative, source) in
+        [("lib/Store/Order.pm", ORDER_PM_LOCAL_IN_STOCK), ("lib/Store/Shelf.pm", SIGNATURE_PM)]
+    {
+        let uri = workspace.uri(relative);
+        // The first `$product` is the declaration, in `my (...)` or the signature.
+        let (decl_line, decl_character) = pos_of(source, "$product", 0)?;
+        let (line, character) = pos_of(source, "$product->in_stock", 0)?;
+        let result = goto_def(&mut harness, &uri, line, character + "$product".len() as u32)?;
+
+        let first = result.as_array().and_then(|items| items.first()).ok_or_else(|| {
+            format!("{relative}: expected `$product`'s declaration, got: {}", describe(&result))
+        })?;
+        let target_uri = first.get("uri").and_then(Value::as_str).ok_or("location uri")?;
+        assert!(target_uri.ends_with(relative), "{relative}: got: {}", describe(&result));
+        assert_eq!(
+            first.pointer("/range/start"),
+            Some(&json!({"line": decl_line, "character": decl_character})),
+            "{relative}: must land on `$product`'s declaration, got: {}",
+            describe(&result)
+        );
+    }
+    Ok(())
+}
+
 /// Control for the same-name exemption: plain `$self->patrol` recursion still
 /// navigates to its own declaration — the refusal must stay chain-scoped.
 #[test]

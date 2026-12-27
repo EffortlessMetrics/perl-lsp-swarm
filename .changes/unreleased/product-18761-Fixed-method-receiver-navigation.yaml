@@ -9,7 +9,7 @@ body: >-
   constructor chain such as `Foo->new->run` or `__PACKAGE__->new->run`, falling
   through to the workspace index when that class lives in another file. The
   same chain without `isa`, a sub-param or method-return receiver, and a cursor
-  on the `->` arrow itself now answer an honest empty result instead of
+  inside the `->` arrow now answer an honest empty result instead of
   attributing the method to the caller's own package or the enclosing sub,
   even when that package declares a same-named sub. Receivers the server
   cannot type yet, such as a renamed invocant (`my $me = shift`) or a
