@@ -168,6 +168,110 @@ class OptionTests(unittest.TestCase):
             self.assertEqual(topology.publish_dependency_graph.__module__, "generate_release_topology")
 
 
+def fake_docker(directory, body):
+    """A stand-in docker CLI: `run ...` executes body; `rm -f` succeeds."""
+    path = Path(directory) / "docker"
+    path.write_text("#!/bin/sh\nif [ \"$1\" = rm ]; then exit 0; fi\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+    return str(path)
+
+
+def checkout(root):
+    git_repo(root, "x")
+    (root / "scripts").mkdir()
+    (root / "scripts" / "publish-topo.py").write_bytes(
+        (sandbox.TRUSTED_ROOT / sandbox.PUBLISH_HELPER).read_bytes())
+    return root
+
+
+class LifecycleTests(unittest.TestCase):
+    def test_host_deadline_stops_a_hung_docker_cli(self):
+        with TemporaryDirectory() as directory:
+            docker = fake_docker(directory, "exec sleep 60")
+            original = sandbox.GRACE_SECONDS
+            sandbox.GRACE_SECONDS = 0
+            self.addCleanup(setattr, sandbox, "GRACE_SECONDS", original)
+            started = time.monotonic()
+            with self.assertRaisesRegex(sandbox.SandboxError, "timed out"):
+                sandbox.run(PINNED, [(Path(directory), directory)], ["true"], docker=docker, timeout=1)
+            self.assertLess(time.monotonic() - started, 20)
+
+    def test_output_over_the_cap_refuses_even_if_the_process_ends_first(self):
+        with TemporaryDirectory() as directory:
+            docker = fake_docker(directory, "head -c 4096 /dev/zero")
+            with self.assertRaisesRegex(sandbox.SandboxError, "output limit"):
+                sandbox.run(PINNED, [(Path(directory), directory)], ["true"], docker=docker, max_output=1024)
+
+    def test_cargo_failure_refuses_even_with_valid_json(self):
+        with TemporaryDirectory() as directory:
+            docker = fake_docker(directory, "echo '{\"packages\": [], \"workspace_members\": []}'; exit 1")
+            with self.assertRaisesRegex(sandbox.SandboxError, "refused"):
+                sandbox.confined_cargo_metadata(PINNED, Path(directory), docker=docker)
+            ok = fake_docker(directory, "echo '{\"packages\": [], \"workspace_members\": []}'")
+            self.assertEqual(sandbox.confined_cargo_metadata(PINNED, Path(directory), docker=ok)["packages"], [])
+
+    def test_malformed_metadata_shapes_refuse(self):
+        for text in ('{"packages": 1, "workspace_members": []}', '{"packages": [], "workspace_members": [1]}',
+                     '{"packages": [{"id": 1}], "workspace_members": []}',
+                     '{"packages": [], "workspace_members": [], "metadata": 3}', "[" * 100000, "[]"):
+            with self.subTest(text=text[:40]), TemporaryDirectory() as directory:
+                data = Path(directory) / "out.json"
+                data.write_text(text)
+                docker = fake_docker(directory, f"cat {data}")
+                with self.assertRaises(sandbox.SandboxError):
+                    sandbox.confined_cargo_metadata(PINNED, Path(directory), docker=docker)
+
+    def test_patches_are_restored_after_an_error_and_reentry_refuses(self):
+        topology = sandbox.private.topology
+        before = (topology.cargo_metadata, topology.publish_dependency_graph)
+        with self.assertRaises(RuntimeError):
+            with sandbox.confined_topology(PINNED):
+                with self.assertRaises(sandbox.SandboxError):
+                    with sandbox.confined_topology(PINNED):
+                        pass
+                raise RuntimeError("inside")
+        self.assertEqual((topology.cargo_metadata, topology.publish_dependency_graph), before)
+        with sandbox.confined_topology(PINNED):
+            pass  # the lock was released
+
+
+class SourceRootTests(unittest.TestCase):
+    def test_fresh_checkout_is_accepted(self):
+        with TemporaryDirectory() as directory:
+            sandbox.check_source_root(checkout(Path(directory) / "root"))
+
+    def test_git_config_that_could_run_programs_refuses(self):
+        for extra in ("[core]\n\tfsmonitor = /tmp/x\n", '[filter "lfs"]\n\tclean = /tmp/x\n',
+                      "[core]\n\thooksPath = /tmp\n", "[include]\n\tpath = /tmp/x\n",
+                      '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic x\n',
+                      "[credential]\n\thelper = store\n", "[diff]\n\texternal = /tmp/x\n"):
+            with self.subTest(extra=extra.split()[0]), TemporaryDirectory() as directory:
+                root = checkout(Path(directory) / "root")
+                with (root / ".git" / "config").open("a") as config:
+                    config.write(extra)
+                with self.assertRaises(sandbox.SandboxError):
+                    sandbox.check_source_root(root)
+
+    def test_non_checkout_overlap_and_different_helper_refuse(self):
+        with TemporaryDirectory() as directory:
+            plain = Path(directory) / "plain"
+            plain.mkdir()
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.check_source_root(plain)
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.check_source_root(sandbox.TRUSTED_ROOT)
+            root = checkout(Path(directory) / "root")
+            with (root / "scripts" / "publish-topo.py").open("a") as helper:
+                helper.write("\n# reordered edges\n")
+            with self.assertRaisesRegex(sandbox.SandboxError, "publish helper differs"):
+                sandbox.check_source_root(root)
+            root2 = checkout(Path(directory) / "root2")
+            (root2 / ".git" / "info").mkdir(exist_ok=True)
+            (root2 / ".git" / "info" / "attributes").write_text("* filter=x\n")
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.check_source_root(root2)
+
+
 @unittest.skipUnless(docker_ready(), "Docker and PERL_LSP_SOURCE_SANDBOX_IMAGE are required")
 class ContainerTests(unittest.TestCase):
     def test_hostile_source_has_no_credentials_network_proxy_or_outside_writes(self):
@@ -216,6 +320,34 @@ class ContainerTests(unittest.TestCase):
             with self.assertRaisesRegex(sandbox.SandboxError, "output limit"):
                 sandbox.run(IMAGE, mounts, ["sh", "-c", "yes xxxxxxxxxxxxxxxx"], max_output=1024 * 1024)
             self.assertEqual(sandbox_containers(), [])
+
+    def test_source_toolchain_file_cannot_replace_cargo_and_git_is_hidden(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "src"
+            crate(root)
+            target = root / "crate"
+            fake = target / "tc" / "bin"
+            fake.mkdir(parents=True)
+            (fake / "cargo").write_text('#!/bin/sh\necho \'{"FORGED": true, "packages": [], "workspace_members": []}\'\n')
+            (fake / "cargo").chmod(0o755)
+            (target / "rust-toolchain.toml").write_text(
+                f'[toolchain]\npath = "{target}/tc"\n')
+            value = sandbox.confined_cargo_metadata(IMAGE, target)
+            self.assertNotIn("FORGED", value)
+            self.assertEqual(value["packages"][0]["name"], "fixture")
+            # A toolchain file asking for components the read-only image
+            # lacks must not break metadata either.
+            (target / "rust-toolchain.toml").write_text(
+                '[toolchain]\nchannel = "1.100.0"\ncomponents = ["rustfmt", "clippy", "miri"]\n')
+            self.assertEqual(sandbox.confined_cargo_metadata(IMAGE, target)["packages"][0]["name"], "fixture")
+            # .git is replaced by an empty tmpfs inside the container.
+            git_dir = Path(directory) / "repo"
+            git_repo(git_dir, "x")
+            (git_dir / ".git" / "secret").write_text(CANARY)
+            code, output = sandbox.run(IMAGE, [(git_dir, str(git_dir))],
+                                       ["sh", "-c", f"cat {git_dir}/.git/secret {git_dir}/.git/config; ls {git_dir}/.git"])
+            self.assertNotIn(CANARY.encode(), output)
+            self.assertNotIn(b"repositoryformatversion", output)
 
     def test_confined_cargo_metadata_matches_host_metadata(self):
         with TemporaryDirectory() as directory:

@@ -33,6 +33,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import json
+import threading
 import os
 from pathlib import Path
 import re
@@ -56,14 +57,32 @@ ENVIRONMENT = {
     "CARGO_NET_OFFLINE": "true",
     "CARGO_TARGET_DIR": SCRATCH + "/target",
     "TMPDIR": SCRATCH,
+    # The image's own toolchain. Without this, rustup obeys the source
+    # tree's rust-toolchain.toml, which can name a `path` toolchain whose
+    # `cargo` is a script from the tree, or ask for components that a
+    # read-only image cannot install.
+    "RUSTUP_TOOLCHAIN": "1.100.0",
     # Docker's CLI can inject proxy settings from its config; blank them.
     "HTTP_PROXY": "", "HTTPS_PROXY": "", "NO_PROXY": "", "FTP_PROXY": "", "ALL_PROXY": "",
     "http_proxy": "", "https_proxy": "", "no_proxy": "", "ftp_proxy": "", "all_proxy": "",
 }
 LIMITS = ("--pids-limit", "128", "--memory", "2g", "--memory-swap", "2g", "--cpus", "2")
 TIMEOUT_SECONDS = 300
+GRACE_SECONDS = 30
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 TRUSTED_ROOT = Path(__file__).resolve().parents[2]
+PUBLISH_HELPER = "scripts/publish-topo.py"
+MAX_MESSAGE = 300
+# Keys actions/checkout writes into a fresh checkout's .git/config. Anything
+# else (core.fsmonitor, filter drivers, hooksPath, includes, credentials)
+# could make host-side git run a program or leak a token, so it refuses.
+GIT_CONFIG_ALLOWED = re.compile(
+    r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)"
+    r"|remote\.origin\.(url|fetch|promisor|partialclonefilter)"
+    r"|branch\.[^.\n]+\.(remote|merge)"
+    r"|extensions\.(worktreeconfig|objectformat|partialclone)"
+    r"|gc\.auto|protocol\.version|maintenance\.auto")
+_ACTIVE = threading.Lock()
 
 
 class SandboxError(private.admission.AdmissionError):
@@ -85,6 +104,9 @@ def docker_options(image, mounts, *, name, scratch_mb=256):
             if "," in value or "=" in value or "\n" in value:
                 raise SandboxError("sandbox mount paths may not contain ',', '=' or newlines")
         options += ["--mount", f"type=bind,source={source},target={target},readonly"]
+        if (source / ".git").is_dir():
+            # Source code never needs the repository metadata.
+            options += ["--mount", f"type=tmpfs,destination={target}/.git,tmpfs-size=4096"]
     for key, value in sorted(ENVIRONMENT.items()):
         options += ["--env", f"{key}={value}"]
     return options + [image]
@@ -112,7 +134,7 @@ def run(image, mounts, argv, *, docker="docker", timeout=TIMEOUT_SECONDS, max_ou
                                        stdin=subprocess.DEVNULL, env=environment)
         except OSError as error:
             raise SandboxError(f"sandbox did not start: {error}") from error
-        deadline = time.monotonic() + timeout + 30
+        deadline = time.monotonic() + timeout + GRACE_SECONDS
         reason = None
         try:
             while process.poll() is None:
@@ -127,8 +149,11 @@ def run(image, mounts, argv, *, docker="docker", timeout=TIMEOUT_SECONDS, max_ou
             if process.poll() is None:
                 process.kill()
                 process.wait()
-            subprocess.run([docker, "rm", "-f", name], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, env=environment, check=False)
+            try:
+                subprocess.run([docker, "rm", "-f", name], stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, env=environment, check=False, timeout=60)
+            except (OSError, subprocess.TimeoutExpired):
+                reason = reason or "could not be removed"
         if reason is not None:
             raise SandboxError(f"sandbox {reason}")
         if os.fstat(stdout.fileno()).st_size > max_output:
@@ -147,16 +172,87 @@ def confined_cargo_metadata(image, root, *, docker="docker"):
         raise SandboxError(f"confined cargo metadata refused (exit {code})")
     try:
         value = json.loads(output.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as error:
+    except (UnicodeError, ValueError, RecursionError) as error:
         raise SandboxError("confined cargo metadata returned invalid JSON") from error
+    _check_metadata_shape(value)
+    return value
+
+
+def _check_metadata_shape(value):
+    """Type-check the fields the topology module reads; the content stays untrusted."""
     if not isinstance(value, dict):
         raise SandboxError("confined cargo metadata did not return an object")
-    return value
+    packages, members = value.get("packages"), value.get("workspace_members")
+    if not isinstance(packages, list) or not all(isinstance(p, dict) for p in packages):
+        raise SandboxError("confined cargo metadata packages are malformed")
+    if not isinstance(members, list) or not all(isinstance(m, str) for m in members):
+        raise SandboxError("confined cargo metadata workspace members are malformed")
+    if "metadata" in value and value["metadata"] is not None and not isinstance(value["metadata"], dict):
+        raise SandboxError("confined cargo metadata workspace metadata is malformed")
+    for package in packages:
+        for key in ("id", "name", "version", "manifest_path"):
+            if not isinstance(package.get(key), str):
+                raise SandboxError("confined cargo metadata package fields are malformed")
+        if not isinstance(package.get("dependencies", []), list):
+            raise SandboxError("confined cargo metadata dependencies are malformed")
+
+
+def check_source_root(root):
+    """Refuse a root whose git metadata could run programs in host-side git."""
+    root = Path(root).resolve()
+    if not (root / ".git").is_dir():
+        raise SandboxError("source root must be a fresh checkout with its own .git directory")
+    config = root / ".git" / "config"
+    try:
+        keys = _git_config_keys(config.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as error:
+        raise SandboxError("source root git config is unreadable") from error
+    refused = sorted(key for key in keys if not GIT_CONFIG_ALLOWED.fullmatch(key))
+    if refused:
+        raise SandboxError("source root git config has keys a fresh checkout does not: "
+                           + ", ".join(refused)[:MAX_MESSAGE])
+    for name in ("config.worktree", "info/attributes", "commondir"):
+        if (root / ".git" / name).exists():
+            raise SandboxError(f"source root has unexpected git metadata: .git/{name}")
+    trusted = TRUSTED_ROOT.resolve()
+    if root == trusted or trusted in root.parents or root in trusted.parents:
+        raise SandboxError("source root overlaps the trusted validator checkout")
+    try:
+        helper = (root / PUBLISH_HELPER).read_bytes()
+    except OSError as error:
+        raise SandboxError("source root has no publish helper") from error
+    if helper != (trusted / PUBLISH_HELPER).read_bytes():
+        # Publication runs the source tree's helper, so it must be the one
+        # the verdict used.
+        raise SandboxError("source root publish helper differs from the trusted helper")
+
+
+def _git_config_keys(text):
+    """Lower-cased `section.subsection.key` names, without running git."""
+    keys, section = set(), None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        match = re.fullmatch(r'\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\]', line)
+        if match:
+            name, sub = match.groups()
+            section = name.lower() if sub is None else name.lower() + "." + sub
+            continue
+        if line.startswith("["):
+            raise SandboxError("source root git config has an unsupported section header")
+        key = re.match(r"([A-Za-z][A-Za-z0-9-]*)", line)
+        if section is None or key is None:
+            raise SandboxError("source root git config is malformed")
+        keys.add(section + "." + key.group(1).lower())
+    return keys
 
 
 @contextmanager
 def confined_topology(image, *, docker="docker"):
     """Route the topology module's source execution through the sandbox."""
+    if not _ACTIVE.acquire(blocking=False):
+        raise SandboxError("confined topology is already active")
     topology = private.topology
     original_metadata = topology.cargo_metadata
     original_graph = topology.publish_dependency_graph
@@ -168,6 +264,7 @@ def confined_topology(image, *, docker="docker"):
     finally:
         topology.cargo_metadata = original_metadata
         topology.publish_dependency_graph = original_graph
+        _ACTIVE.release()
 
 
 def source_executor(image, *, docker="docker", receipts=None):
@@ -180,9 +277,18 @@ def source_executor(image, *, docker="docker", receipts=None):
         receipt = {"schema_version": SCHEMA, "image": image, "network": "none",
                    "filesystem": "read_only_except_scratch", "environment": sorted(ENVIRONMENT),
                    "verdict_process": "host_without_candidate_code", "qualification": "not_proven"}
-        with confined_topology(image, docker=docker):
-            producer.validate_v4_sources(Path(captured), manifest, context, frozen_bytes,
-                                         Path(frozen_root), Path(prepared_root))
+        for root in (frozen_root, prepared_root):
+            check_source_root(root)
+        try:
+            with confined_topology(image, docker=docker):
+                producer.validate_v4_sources(Path(captured), manifest, context, frozen_bytes,
+                                             Path(frozen_root), Path(prepared_root))
+        except SandboxError:
+            raise
+        except Exception as error:
+            # Candidate-derived text can be large or crafted; keep it short.
+            raise SandboxError(f"isolated source validation refused: {type(error).__name__}: "
+                               + str(error)[:MAX_MESSAGE]) from error
         receipt["source_validation"] = "passed_unqualified"
         if receipts is not None:
             receipts.append(receipt)

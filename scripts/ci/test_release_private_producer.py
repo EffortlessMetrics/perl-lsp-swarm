@@ -95,11 +95,15 @@ class PrivateProducerTests(unittest.TestCase):
                 # The #8576 sandbox executor: verdict on the host, the trusted
                 # publish helper, and cargo metadata confined (stubbed here;
                 # the container itself is covered by test_release_source_sandbox).
-                with patch.object(sandbox, "confined_cargo_metadata", return_value=metadata) as confined:
+                # The fixture roots are not git checkouts; check_source_root has
+                # its own tests in test_release_source_sandbox.
+                with patch.object(sandbox, "confined_cargo_metadata", return_value=metadata) as confined, \
+                        patch.object(sandbox, "check_source_root") as checked:
                     executor = sandbox.source_executor("rust@sha256:" + "a" * 64)
                     receipt = executor(captured, manifest, context, frozen_bytes, frozen_root, root)
                     fixture.require(receipt["qualification"] == "not_proven", "sandbox receipt qualified")
                     fixture.require(confined.call_count >= 1, "cargo metadata was not confined")
+                    fixture.require(checked.call_count == 2, "both source roots were not checked")
                     helper_path = root / "scripts" / "publish-topo.py"
                     honest_helper = helper_path.read_bytes()
                     # A hostile prepared helper (which could end the verdict
