@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import sys
 import tarfile
 import zipfile
@@ -60,6 +61,38 @@ def archive_member_digest(archive: Path, name: str) -> str:
         raise PackageEvidenceError(str(error)) from error
 
 
+# Spelled out because PureWindowsPath.is_reserved is deprecated since Python 3.13.
+WINDOWS_RESERVED_NAME = re.compile(
+    r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(?:\..*)?", re.IGNORECASE
+)
+
+
+def validate_windows_inventory(archive: Path, package_name: str) -> None:
+    # Workflow package names, binaries, checksum and license files use ASCII.
+    # Validate components before interpreting directories or folding case.
+    entries: set[str] = set()
+    prefixes: dict[str, tuple[str, bool]] = {}
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            raw = info.orig_filename
+            parts = raw.removesuffix("/").split("/")
+            if parts[0] != package_name or (len(parts) == 1 and not info.is_dir()):
+                raise PackageEvidenceError("archive member outside expected package directory")
+            for depth, part in enumerate(parts, 1):
+                if (not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part.endswith(".")
+                        or WINDOWS_RESERVED_NAME.fullmatch(part)):
+                    raise PackageEvidenceError("noncanonical Windows package member")
+                prefix = "/".join(parts[:depth])
+                key = prefix.lower()
+                directory = depth < len(parts) or raw.endswith("/")
+                identity = (prefix, directory)
+                if prefixes.setdefault(key, identity) != identity:
+                    raise PackageEvidenceError("ambiguous Windows package member")
+            if key in entries:
+                raise PackageEvidenceError("archive has duplicate members")
+            entries.add(key)
+
+
 def build(
     receipt_path: Path,
     package_dir: Path,
@@ -105,11 +138,16 @@ def build(
         except ValueError as error:
             raise PackageEvidenceError(f"{label} escapes workspace") from error
     expected_extension = ".zip" if "windows" in target else ".tar.gz"
-    expected_archive = f"perllsp-{version}-{target}{expected_extension}"
+    package_name = f"perllsp-{version}-{target}"
+    if package_dir.name != package_name:
+        raise PackageEvidenceError(f"package directory is not canonical: expected {package_name}")
+    expected_archive = f"{package_name}{expected_extension}"
     if archive.name != expected_archive:
         raise PackageEvidenceError(
             f"archive name is not canonical: expected {expected_archive}, got {archive.name}"
         )
+    if expected_extension == ".zip":
+        validate_windows_inventory(archive, package_name)
     evidence: list[dict[str, str]] = []
     observed: set[str] = set()
     for row in rows:
@@ -132,9 +170,7 @@ def build(
             raise PackageEvidenceError(f"pre-strip build output digest mismatch: {executable}")
         packaged = package_dir / file_name
         post_strip = digest(packaged)
-        # 7-Zip receives the expanded Windows file list and stores flat names;
-        # tar receives the package directory and retains its top-level prefix.
-        member_path = file_name if "windows" in target else f"{package_dir.name}/{file_name}"
+        member_path = f"{package_name}/{file_name}"
         if archive_member_digest(archive, member_path) != post_strip:
             raise PackageEvidenceError(f"archive member differs from packaged bytes: {member_path}")
         evidence.append(

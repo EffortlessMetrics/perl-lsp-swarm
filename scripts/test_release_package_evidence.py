@@ -8,6 +8,8 @@ import io
 import importlib.util
 import json
 import os
+import shutil
+import textwrap
 import stat
 import subprocess
 import sys
@@ -129,7 +131,7 @@ def fixture(root: Path, target: str = TARGET) -> tuple[Path, Path, Path]:
         archive = root / f"{package_dir.name}.zip"
         with zipfile.ZipFile(archive, "w") as bundle:
             for path in package_dir.iterdir():
-                bundle.write(path, arcname=path.name)
+                bundle.write(path, arcname=f"{package_dir.name}/{path.name}")
     else:
         archive = root / f"{package_dir.name}.tar.gz"
         with tarfile.open(archive, "w:gz") as bundle:
@@ -376,7 +378,7 @@ class ReleasePackageEvidenceTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
-    def test_windows_zip_uses_flat_binary_members(self) -> None:
+    def test_windows_zip_uses_versioned_binary_members(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             receipt, package_dir, archive = fixture(root, WINDOWS_TARGET)
@@ -390,20 +392,86 @@ class ReleasePackageEvidenceTests(unittest.TestCase):
                 os.chdir(previous)
             self.assertEqual(
                 [row["member_path"] for row in value["binaries"]],
-                ["perllsp.exe", "perl-dap.exe"],
+                [f"{package_dir.name}/{name}.exe" for name in ("perllsp", "perl-dap")],
             )
+
+    def test_workflow_packaging_reaches_evidence_cli(self) -> None:
+        workflow = (MODULE.parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        step = workflow.split("      - name: Package binaries\n", 1)[1].split("\n      - name:", 1)[0]
+        body = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for target in (TARGET, WINDOWS_TARGET, "aarch64-pc-windows-msvc"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
+                archiver = "7z" if "windows" in target else "tar"
+                if not shutil.which(archiver) or not shutil.which("bash"):
+                    self.skipTest(f"requires bash and {archiver}")
+                root = Path(directory)
+                receipt, package, archive = fixture(root, target)
+                archive.unlink()
+                for document in ("README.md", "LICENSE-APACHE", "LICENSE-MIT"):
+                    (root / document).write_bytes(b"fixture\n")
+                subprocess.run(["bash", "-c", body], cwd=root, check=True,
+                               env={**os.environ, "TARGET": target, "VERSION": VERSION,
+                                    "USE_CROSS": "true", "GITHUB_ENV": str(root / "env")})
+                output = root / "evidence.json"
+                subprocess.run([sys.executable, str(MODULE), "--receipt", str(receipt),
+                                "--package-dir", str(package), "--archive", str(archive),
+                                "--source-sha", SOURCE, "--version", VERSION, "--target", target,
+                                "--output", str(output)], cwd=root, check=True, capture_output=True)
+                for row in json.loads(output.read_bytes())["binaries"]:
+                    name = row["executable"] + (".exe" if "windows" in target else "")
+                    self.assertEqual(row["member_path"], f"{package.name}/{name}")
+                    self.assertEqual(row["post_strip_sha256"], sha((package / name).read_bytes()))
+
+    def test_foreign_zip_roots_fail_even_alongside_the_expected_root(self) -> None:
+        for foreign in ("", "perllsp-0.18.0-" + WINDOWS_TARGET + "/", "other/"):
+            for mode in ("w", "a"):
+                with self.subTest(foreign=foreign, mode=mode), tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    receipt, package, archive = fixture(root, WINDOWS_TARGET)
+                    with zipfile.ZipFile(archive, mode) as bundle:
+                        for path in package.iterdir():
+                            bundle.write(path, arcname=foreign + path.name)
+                    out = root / "evidence.json"
+                    result = subprocess.run([sys.executable, str(MODULE), "--receipt", str(receipt),
+                                             "--package-dir", str(package), "--archive", str(archive),
+                                             "--version", VERSION, "--target", WINDOWS_TARGET,
+                                             "--source-sha", SOURCE, "--output", str(out)],
+                                            cwd=root, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("outside expected package directory", result.stderr)
+                    self.assertFalse(out.exists())
+
+    def test_windows_inventory_refuses_ambiguous_document_names(self) -> None:
+        for names in (("Notes.txt", "NOTES.txt"), ("Notes", "Notes/index.txt"),
+                      ("notes/index.txt", "Notes/readme.txt"), ("draft notes.txt",), ("aux.txt",), ("Com1",),
+                      ("../escape.txt",), ("dot.",)):
+            with self.subTest(names=names), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                receipt, package, archive = fixture(root, WINDOWS_TARGET)
+                with zipfile.ZipFile(archive, "a") as bundle:
+                    for name in names:
+                        bundle.writestr(f"{package.name}/{name}", b"fixture")
+                output = root / "evidence.json"
+                result = subprocess.run([sys.executable, str(MODULE), "--receipt", str(receipt),
+                                         "--package-dir", str(package), "--archive", str(archive),
+                                         "--version", VERSION, "--target", WINDOWS_TARGET,
+                                         "--source-sha", SOURCE, "--output", str(output)],
+                                        cwd=root, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Windows package member", result.stderr)
+                self.assertFalse(output.exists())
 
     def test_windows_zip_member_drift_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             receipt, package_dir, archive = fixture(root, WINDOWS_TARGET)
             with zipfile.ZipFile(archive, "w") as bundle:
-                bundle.writestr("perllsp.exe", b"drift")
-                bundle.write(package_dir / "perl-dap.exe", arcname="perl-dap.exe")
+                bundle.writestr(f"{package_dir.name}/perllsp.exe", b"drift")
+                bundle.write(package_dir / "perl-dap.exe", arcname=f"{package_dir.name}/perl-dap.exe")
             previous = Path.cwd()
             os.chdir(root)
             try:
-                with self.assertRaisesRegex(subject.PackageEvidenceError, "archive member"):
+                with self.assertRaisesRegex(subject.PackageEvidenceError, "differs from packaged bytes"):
                     subject.build(
                         receipt, package_dir, archive, SOURCE, VERSION, WINDOWS_TARGET
                     )

@@ -11,6 +11,14 @@ metadata. The current manifests describe public-beta artifacts.
 - `distribution/chocolatey/` contains the Chocolatey package files.
 - `distribution/winget/perl-lsp.yaml` is the repo-local winget manifest source.
 
+The Windows release ZIP keeps every file inside
+`perllsp-<version>-x86_64-pc-windows-msvc/`. To check a rendered Scoop manifest
+against a downloaded ZIP, run:
+
+```bash
+bash scripts/tests/test-distribution-manifest-consistency.sh --scoop-archive MANIFEST ZIP
+```
+
 ## Release Flow
 
 The release workflows download the Windows release asset, compute its SHA256,

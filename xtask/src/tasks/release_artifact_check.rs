@@ -207,8 +207,13 @@ fn validate_dist(
             });
         }
 
-        let archive_entries = read_archive_entries(&path, &ext)
-            .with_context(|| format!("reading archive {}", path.display()))?;
+        let archive_entries = if platform == "windows" && ext == ".zip" {
+            let member = format!("perllsp-{version}-{triple}/perllsp.exe");
+            read_zip_entries(&path, Some((&member, &mut violations)))
+        } else {
+            read_archive_entries(&path, &ext)
+        }
+        .with_context(|| format!("reading archive {}", path.display()))?;
         check_required_binaries(file_name, &archive_entries, spec, &mut violations);
         check_no_external_tooling(file_name, &archive_entries, &mut violations);
 
@@ -490,7 +495,7 @@ fn hex_lower(bytes: &[u8]) -> String {
 }
 
 fn read_archive_entries(path: &Path, ext: &str) -> Result<Vec<ArchiveEntry>> {
-    if ext.ends_with(".zip") { read_zip_entries(path) } else { read_tar_gz_entries(path) }
+    if ext.ends_with(".zip") { read_zip_entries(path, None) } else { read_tar_gz_entries(path) }
 }
 
 fn read_tar_gz_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
@@ -521,7 +526,10 @@ fn read_tar_gz_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
 /// Read a ZIP central directory and return its file entries. Only the central
 /// directory is parsed (entry names + external attributes); file data is never
 /// decompressed. ZIP64 archives are not supported (release archives are small).
-fn read_zip_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
+fn read_zip_entries(
+    path: &Path,
+    required: Option<(&str, &mut Vec<Violation>)>,
+) -> Result<Vec<ArchiveEntry>> {
     let data = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
@@ -546,6 +554,9 @@ fn read_zip_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
     let cd_offset = read_u32(&data, eocd + 16)? as usize;
 
     let mut out = Vec::new();
+    let required_name = required.as_ref().map(|(name, _)| name.as_bytes());
+    let mut matching_attrs = Vec::new();
+    let mut parsed = 0;
     let mut pos = cd_offset;
     for _ in 0..total_entries {
         // All offsets use checked arithmetic and `.get()` slicing so a malformed
@@ -569,6 +580,10 @@ fn read_zip_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
         let Some(raw_name) = data.get(name_start..name_end) else {
             break;
         };
+        // Keep literal member names and duplicate rows distinct for the Windows selector.
+        if Some(raw_name) == required_name {
+            matching_attrs.push(external_attrs);
+        }
         let normalized = String::from_utf8_lossy(raw_name).replace('\\', "/");
         // Directory entries end in `/`.
         if !normalized.ends_with('/') {
@@ -582,6 +597,27 @@ fn read_zip_entries(path: &Path) -> Result<Vec<ArchiveEntry>> {
             break;
         };
         pos = next_pos;
+        parsed += 1;
+    }
+
+    if let Some((member, violations)) = required {
+        if parsed != total_entries || pos > eocd || data[pos..eocd].starts_with(&CD_SIG) {
+            bail!("cannot verify `{member}`: inconsistent ZIP central directory");
+        }
+        let problem = match matching_attrs.as_slice() {
+            [] => Some("missing required Windows server member"),
+            [attrs] if attrs & 0x10 != 0 || !matches!((attrs >> 16) & 0o170000, 0 | 0o100000) => {
+                Some("expected a regular file for Windows server member")
+            }
+            [_] => None,
+            _ => Some("duplicate Windows server member"),
+        };
+        if let Some(problem) = problem {
+            violations.push(Violation {
+                location: path.display().to_string(),
+                message: format!("{problem} `{member}`"),
+            });
+        }
     }
     Ok(out)
 }
@@ -1306,13 +1342,13 @@ mod tests {
         Ok(targets)
     }
 
-    /// Matrix targets that ship a flat `.zip`, derived by the same rule the
-    /// "Package binaries" step uses (`[[ "$TARGET" == *"windows"* ]]`): those
-    /// get `7z a ... "${PKG_NAME}"/*` with no top-level directory, so they are
-    /// exactly the targets that need a binstall `pkg-fmt`/`bin-dir` override.
-    /// Every other target ships the nested `.tar.gz` the binstall defaults
-    /// describe.
-    fn flat_zip_matrix_targets() -> Result<Vec<String>> {
+    /// Matrix targets that ship a `.zip`, derived by the same rule the
+    /// "Package binaries" step uses (`[[ "$TARGET" == *"windows"* ]]`). Their
+    /// members keep the versioned package directory like the `.tar.gz`, so
+    /// they need only a binstall `pkg-fmt` override (#19680). The real member
+    /// layout is checked against archive bytes by `artifact-check`, not by the
+    /// spelling of the 7z command.
+    fn zip_matrix_targets() -> Result<Vec<String>> {
         Ok(release_matrix_targets()?.into_iter().filter(|t| t.contains("windows")).collect())
     }
 
@@ -1332,18 +1368,13 @@ mod tests {
             "release.yml no longer nests the tarball under PKG_NAME; \
              update bin-dir in crates/perllsp/Cargo.toml"
         );
-        assert!(
-            workflow.contains(r#"7z a "${PKG_NAME}${EXT}" "${PKG_NAME}"/*"#),
-            "release.yml no longer flattens the zip; update the \
-             windows bin-dir overrides in crates/perllsp/Cargo.toml"
-        );
         // The zip/tar split must stay keyed on the target name containing
-        // "windows": flat_zip_matrix_targets() derives the expected override
+        // "windows": zip_matrix_targets() derives the expected override
         // set from that rule.
         assert!(
             workflow.contains(r#"if [[ "$TARGET" == *"windows"* ]]; then"#),
             "release.yml no longer selects the archive format by target name; \
-             update flat_zip_matrix_targets() in xtask/src/tasks/release_artifact_check.rs"
+             update zip_matrix_targets() in xtask/src/tasks/release_artifact_check.rs"
         );
         Ok(())
     }
@@ -1376,8 +1407,8 @@ mod tests {
     }
 
     /// The per-target override table must be an exact projection of the
-    /// release topology (#8338): every flat-zip matrix target carries the
-    /// zip/flat override, nothing else does, and no override may name a target
+    /// release topology (#8338): every zip matrix target carries the
+    /// zip-format override, nothing else does, and no override may name a target
     /// the matrix does not build (fail closed on both sides).
     #[test]
     fn binstall_overrides_derive_from_release_topology() -> Result<()> {
@@ -1393,14 +1424,14 @@ mod tests {
             .unwrap_or_default();
         let declared_set: std::collections::BTreeSet<&str> = declared.iter().copied().collect();
 
-        let expected = flat_zip_matrix_targets()?;
+        let expected = zip_matrix_targets()?;
         let expected_set: std::collections::BTreeSet<&str> =
             expected.iter().map(String::as_str).collect();
 
         let missing: Vec<&str> = expected_set.difference(&declared_set).copied().collect();
         assert!(
             missing.is_empty(),
-            "release matrix ships a flat .zip for {missing:?} but \
+            "release matrix ships a .zip for {missing:?} but \
              crates/perllsp/Cargo.toml declares no binstall override for them — \
              `cargo binstall perllsp --target <target>` would resolve the wrong \
              archive format and member layout"
@@ -1422,11 +1453,11 @@ mod tests {
                 Some("zip"),
                 "{target} ships a .zip, so its override must set pkg-fmt = zip"
             );
-            assert_eq!(
-                entry.get("bin-dir").and_then(|v| v.as_str()),
-                Some("{ bin }{ binary-ext }"),
-                "{target}'s zip is flat (no top-level directory), so its bin-dir \
-                 must not name one"
+            // The zip keeps the versioned package directory, so the override
+            // inherits the default bin-dir checked above (#19680).
+            assert!(
+                entry.get("bin-dir").is_none(),
+                "{target}'s override must inherit the default versioned bin-dir"
             );
             // `archive-suffix` follows pkg-fmt, so an override-local pkg-url is
             // how a stale asset spelling could hide behind a correct pkg-fmt.
@@ -1445,7 +1476,7 @@ mod tests {
         assert_eq!(
             declared_set.len(),
             expected_set.len(),
-            "override count must equal the flat-zip target count exactly"
+            "override count must equal the zip target count exactly"
         );
         assert!(
             !expected.is_empty(),

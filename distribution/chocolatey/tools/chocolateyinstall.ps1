@@ -19,9 +19,10 @@ $packageArgs = @{
 
 Install-ChocolateyZipPackage @packageArgs
 
-# Locate extracted binary in either legacy versioned folder or current root layout.
+# The release ZIP keeps the versioned package directory; fall back to the root.
+# The parentheses keep the comma from passing both entries to Join-Path.
 $installPaths = @(
-  Join-Path $env:ChocolateyPackageFolder "perllsp-${packageVersion}-x86_64-pc-windows-msvc",
+  (Join-Path $env:ChocolateyPackageFolder "perllsp-${packageVersion}-x86_64-pc-windows-msvc"),
   $env:ChocolateyPackageFolder
 )
 $binaryPath = $installPaths |

@@ -1,0 +1,12 @@
+project: product
+component: Packaging and distribution
+kind: Fixed
+body: >-
+  Cargo Binstall, Scoop and Chocolatey now find `perllsp.exe` inside the
+  versioned directory of the Windows release ZIP. Scoop and Chocolatey also
+  find `perl-dap.exe` there.
+time: 2026-12-25T07:00:00Z
+custom:
+  PR: "19923"
+  Slug: windows-package-layout
+  Breaking: "no"
