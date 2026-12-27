@@ -79,9 +79,12 @@ MAX_MESSAGE = 300
 GIT_CONFIG_ALLOWED = re.compile(
     r"core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)"
     r"|remote\.origin\.(url|fetch|promisor|partialclonefilter)"
-    r"|branch\.[^.\n]+\.(remote|merge)"
+    r"|branch\..+\.(remote|merge)"
     r"|extensions\.(worktreeconfig|objectformat|partialclone)"
     r"|gc\.auto|protocol\.version|maintenance\.auto")
+# `git sparse-checkout disable`, which actions/checkout runs, leaves this
+# file behind after unsetting extensions.worktreeConfig.
+WORKTREE_CONFIG_ALLOWED = re.compile(r"core\.(sparsecheckout|sparsecheckoutcone)|index\.sparse")
 _ACTIVE = threading.Lock()
 
 
@@ -211,12 +214,25 @@ def check_source_root(root):
     if refused:
         raise SandboxError("source root git config has keys a fresh checkout does not: "
                            + ", ".join(refused)[:MAX_MESSAGE])
-    for name in ("config.worktree", "info/attributes", "commondir"):
+    worktree = root / ".git" / "config.worktree"
+    if worktree.exists():
+        try:
+            extra = _git_config_keys(worktree.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError) as error:
+            raise SandboxError("source root worktree config is unreadable") from error
+        if any(not WORKTREE_CONFIG_ALLOWED.fullmatch(key) for key in extra):
+            raise SandboxError("source root worktree config has unexpected keys")
+    for name in ("info/attributes", "commondir"):
         if (root / ".git" / name).exists():
             raise SandboxError(f"source root has unexpected git metadata: .git/{name}")
+    hooks = root / ".git" / "hooks"
+    if hooks.is_dir() and any(not entry.name.endswith(".sample") for entry in hooks.iterdir()):
+        raise SandboxError("source root has active git hooks")
     trusted = TRUSTED_ROOT.resolve()
     if root == trusted or trusted in root.parents or root in trusted.parents:
         raise SandboxError("source root overlaps the trusted validator checkout")
+    if (root / PUBLISH_HELPER).is_symlink():
+        raise SandboxError("source root publish helper is a symlink")
     try:
         helper = (root / PUBLISH_HELPER).read_bytes()
     except OSError as error:
@@ -272,13 +288,16 @@ def source_executor(image, *, docker="docker", receipts=None):
     if not isinstance(image, str) or not PINNED_IMAGE.fullmatch(image):
         raise SandboxError("sandbox image must be pinned by sha256 digest")
 
+    def check_roots(*roots):
+        for root in roots:
+            check_source_root(root)
+
     def execute(captured, manifest, context, frozen_bytes, frozen_root, prepared_root):
         import release_private_producer as producer
         receipt = {"schema_version": SCHEMA, "image": image, "network": "none",
                    "filesystem": "read_only_except_scratch", "environment": sorted(ENVIRONMENT),
                    "verdict_process": "host_without_candidate_code", "qualification": "not_proven"}
-        for root in (frozen_root, prepared_root):
-            check_source_root(root)
+        check_roots(frozen_root, prepared_root)
         try:
             with confined_topology(image, docker=docker):
                 producer.validate_v4_sources(Path(captured), manifest, context, frozen_bytes,
@@ -293,4 +312,5 @@ def source_executor(image, *, docker="docker", receipts=None):
         if receipts is not None:
             receipts.append(receipt)
         return receipt
+    execute.check_roots = check_roots
     return execute

@@ -240,11 +240,71 @@ class SourceRootTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             sandbox.check_source_root(checkout(Path(directory) / "root"))
 
+    def test_actions_checkout_command_sequence_is_accepted(self):
+        # The commands actions/checkout v4-v6 runs for a full-history SHA
+        # checkout without credentials, including the leftover config.worktree.
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                   GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+
+        def git(cwd, *argv):
+            return subprocess.run(["/usr/bin/git", *argv], cwd=cwd, check=True, env=env,
+                                  capture_output=True, text=True).stdout.strip()
+
+        with TemporaryDirectory() as directory:
+            origin = checkout(Path(directory) / "origin")
+            git(origin, "add", "scripts")
+            git(origin, "commit", "-q", "-m", "helper")
+            git(origin, "branch", "-M", "release/v0.18.0")
+            sha = git(origin, "rev-parse", "HEAD")
+            root = Path(directory) / "root"
+            root.mkdir()
+            for argv in (["init", "-q"], ["remote", "add", "origin", str(origin)],
+                         ["config", "--local", "gc.auto", "0"],
+                         ["-c", "protocol.version=2", "fetch", "-q", "--no-tags", "origin",
+                          "+refs/heads/*:refs/remotes/origin/*"],
+                         ["sparse-checkout", "disable"],
+                         ["config", "--local", "--unset-all", "extensions.worktreeConfig"],
+                         ["checkout", "-q", "--force", sha]):
+                git(root, *argv)
+            self.assertTrue((root / ".git" / "config.worktree").exists())
+            sandbox.check_source_root(root)
+            # Checked out by a branch name with dots, too.
+            git(root, "checkout", "-q", "-B", "release/v0.18.0", "--track", "origin/release/v0.18.0")
+            sandbox.check_source_root(root)
+            with (root / ".git" / "config.worktree").open("a") as extra:
+                extra.write("[core]\n\tfsmonitor = /tmp/x\n")
+            with self.assertRaises(sandbox.SandboxError):
+                sandbox.check_source_root(root)
+
+    def test_active_hooks_and_symlinked_helper_refuse(self):
+        with TemporaryDirectory() as directory:
+            root = checkout(Path(directory) / "root")
+            hook = root / ".git" / "hooks" / "post-index-change"
+            hook.parent.mkdir(exist_ok=True)
+            hook.write_text("#!/bin/sh\n")
+            with self.assertRaisesRegex(sandbox.SandboxError, "hooks"):
+                sandbox.check_source_root(root)
+            root2 = checkout(Path(directory) / "root2")
+            helper = root2 / "scripts" / "publish-topo.py"
+            copy = Path(directory) / "copy.py"
+            copy.write_bytes(helper.read_bytes())
+            helper.unlink()
+            helper.symlink_to(copy)
+            with self.assertRaisesRegex(sandbox.SandboxError, "symlink"):
+                sandbox.check_source_root(root2)
+
+    def test_roots_are_vetted_before_the_producer_runs_host_git(self):
+        executor = sandbox.source_executor(PINNED)
+        with TemporaryDirectory() as directory:
+            with self.assertRaises(sandbox.SandboxError):
+                executor.check_roots(Path(directory))
+
     def test_git_config_that_could_run_programs_refuses(self):
         for extra in ("[core]\n\tfsmonitor = /tmp/x\n", '[filter "lfs"]\n\tclean = /tmp/x\n',
                       "[core]\n\thooksPath = /tmp\n", "[include]\n\tpath = /tmp/x\n",
                       '[http "https://github.com/"]\n\textraheader = AUTHORIZATION: basic x\n',
-                      "[credential]\n\thelper = store\n", "[diff]\n\texternal = /tmp/x\n"):
+                      "[credential]\n\thelper = store\n", "[diff]\n\texternal = /tmp/x\n",
+                      '[remote "origin"]\n\tuploadpack = touch /tmp/x\n'):
             with self.subTest(extra=extra.split()[0]), TemporaryDirectory() as directory:
                 root = checkout(Path(directory) / "root")
                 with (root / ".git" / "config").open("a") as config:

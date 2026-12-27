@@ -125,6 +125,13 @@ class PrivateProducerTests(unittest.TestCase):
         fixture.require(result['qualification'] == 'not_proven', 'unsigned bytes qualified')
         fixture.require(result['source_validation'] == 'not_proven', 'unadmitted source reported validated')
         noop = producer.observe(**dict(context, admitted_source_executor=lambda *args: None))
+        # An executor's root check runs before any host git call on the roots.
+        def refusing(*args):
+            raise AssertionError("executor ran")
+        refusing.check_roots = Mock(side_effect=producer.private.admission.AdmissionError("vetted"))
+        with patch.object(producer.private.topology, "git_head", side_effect=AssertionError("host git ran")):
+            fixture.refuses(lambda: producer.observe(**dict(context, admitted_source_executor=refusing)))
+        fixture.require(refusing.check_roots.call_count == 1, "roots were not vetted first")
         fixture.require(noop['source_validation'] == 'not_proven' and noop['qualification'] == 'not_proven',
                         'no-op executor upgraded a receipt')
         fixture.require(result['terminal_manifest_sha256'] == expected['terminal_manifest_sha256'],
