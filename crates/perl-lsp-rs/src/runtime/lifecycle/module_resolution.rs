@@ -197,6 +197,10 @@ fn resolve_module_uri_for_folder(
                 let path = crate::runtime::source_path_from_uri(uri)?;
                 Some(std::fs::canonicalize(&path).unwrap_or(path))
             };
+            // The file can be open under both spellings, and then the resolved one stands.
+            if open_document_uris.contains(&uri) {
+                return ModuleUriResolution::Resolved(uri);
+            }
             let relative_path = perl_module::module_name_to_path(module_name);
             let resolved_path = has_open_match.then(|| real_path(&uri)).flatten();
             let open = open_document_uris.iter().find(|open| {

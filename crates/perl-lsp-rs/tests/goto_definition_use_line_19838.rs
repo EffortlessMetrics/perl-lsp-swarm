@@ -58,7 +58,7 @@ impl Session {
     }
 
     /// Definition targets, as `(path relative to the root, line)`, for the module
-    /// named on the first line of `source`.
+    /// named on the first `use Module` line of `source`.
     fn definition(
         &mut self,
         relative: &str,
@@ -67,9 +67,15 @@ impl Session {
         let uri = self.workspace.uri(relative);
         self.harness.open(&uri, source)?;
         self.harness.barrier();
+        let line = source
+            .lines()
+            .position(|line| {
+                line.strip_prefix("use ").is_some_and(|name| name.starts_with(char::is_uppercase))
+            })
+            .ok_or("no module is used in source")?;
         let result = self.harness.request_with_timeout(
             "textDocument/definition",
-            json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": 6}}),
+            json!({"textDocument": {"uri": uri}, "position": {"line": line, "character": 6}}),
             Duration::from_secs(5),
         )?;
         let root = self.workspace.uri("");
@@ -168,6 +174,38 @@ fn use_line_link_opens_the_callers_own_copy() -> TestResult {
     Ok(())
 }
 
+/// The link follows the `use lib` and `no lib` lines above it, like
+/// go-to-definition, whichever copy is open in a tab (#19984).
+#[test]
+fn use_line_link_follows_use_lib() -> TestResult {
+    let test_copy = module("Foo::Util", 4);
+    let mut session = Session::start(
+        &["ws"],
+        &[
+            ("ws/.perl-lsp.toml", &config(&["lib"])),
+            ("ws/lib/Foo/Util.pm", &module("Foo::Util", 2)),
+            ("ws/t/lib/Foo/Util.pm", &test_copy),
+        ],
+    )?;
+    let above = "use lib 't/lib';\nuse Foo::Util;\n";
+    let after = "use Foo::Util;\nuse lib 't/lib';\n";
+    let cancelled = "use lib 't/lib';\nno lib 't/lib';\nuse Foo::Util;\n";
+    for round in ["closed", "open"] {
+        for (name, source, expected) in [
+            ("above", above, "ws/t/lib/Foo/Util.pm"),
+            ("after", after, "ws/lib/Foo/Util.pm"),
+            ("cancelled", cancelled, "ws/lib/Foo/Util.pm"),
+        ] {
+            let script = format!("ws/t/{name}_{round}.t");
+            assert_eq!(session.link_target(&script, source)?, expected, "{script}");
+            assert_eq!(session.definition(&script, source)?, target(expected, 0), "{script}");
+        }
+        let open = session.workspace.uri("ws/t/lib/Foo/Util.pm");
+        session.harness.open(&open, &test_copy)?;
+    }
+    Ok(())
+}
+
 /// Controls: with no copy in the caller's folder, another folder's module
 /// and an unsaved open module are still found.
 #[test]
@@ -202,5 +240,28 @@ fn use_line_keeps_the_open_path_of_a_symlinked_project() -> TestResult {
     let open = session.workspace.uri("link/lib/Foo/Util.pm");
     session.harness.open(&open, &util)?;
     assert_eq!(session.definition("link/one.pl", USE_LINE)?, target("link/lib/Foo/Util.pm", 0));
+    Ok(())
+}
+
+/// With one file open under both its real path and the project's symlink, the
+/// answer is the project's spelling, not whichever tab comes first (#19984).
+#[cfg(unix)]
+#[test]
+fn use_line_prefers_the_projects_spelling_when_both_are_open() -> TestResult {
+    let mut session = Session::start(&["link"], &[("real/.perl-lsp.toml", &config(&["lib"]))])?;
+    let root = session.workspace.dir.path().to_path_buf();
+    std::os::unix::fs::symlink(root.join("real"), root.join("link"))?;
+    // The open tabs have no fixed order, so one module could pass by luck.
+    for name in ["One", "Two", "Three", "Four", "Five", "Six"] {
+        let source = module(name, 2);
+        session.workspace.write(&format!("real/lib/{name}.pm"), &source)?;
+        for folder in ["real", "link"] {
+            let uri = session.workspace.uri(&format!("{folder}/lib/{name}.pm"));
+            session.harness.open(&uri, &source)?;
+        }
+        let script = format!("use {name};\n");
+        let expected = format!("link/lib/{name}.pm");
+        assert_eq!(session.link_target(&format!("link/{name}.pl"), &script)?, expected);
+    }
     Ok(())
 }

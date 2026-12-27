@@ -482,12 +482,11 @@ fn did_change_configuration_updates_perl5lib_workspace_settings()
 /// This is a compile-time check that the documentation exists
 #[test]
 fn resolution_precedence_is_documented() {
-    // The resolve_module_to_path function should have documentation
-    // describing the 4-tier precedence order:
-    // 1. Open Documents
-    // 2. Workspace Folders
-    // 3. Configured Include Paths
-    // 4. System @INC (opt-in)
+    // The resolve_module_to_path_with_doc function should have documentation
+    // describing the precedence order:
+    // 1. The caller's own workspace folder, along all effective include roots
+    // 2. Open Documents
+    // 3. All Workspace Folders
 
     // This test serves as a reminder to maintain the documentation
     // If this test compiles, the function exists (documentation is in source)

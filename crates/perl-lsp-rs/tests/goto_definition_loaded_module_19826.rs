@@ -286,6 +286,95 @@ fn reopening_a_parent_package_keeps_its_inherited_methods() -> TestResult {
     Ok(())
 }
 
+/// `lib/Mid.pm` inherits from `Base`, and the calling file declares `Mid` too.
+/// Returns where `needle` in `caller` leads (#19984).
+fn reopened_mid(
+    caller_path: &str,
+    caller: &str,
+    needle: &str,
+) -> Result<Vec<(String, u64)>, Box<dyn std::error::Error>> {
+    let base = "package Base;\nsub marker { 1 }\nsub base_only { 1 }\n1;\n";
+    let extra = "package Extra;\n\n\nsub marker { 1 }\nsub extra_only { 1 }\n1;\n";
+    let mut session = Session::start(
+        &["ws"],
+        &[
+            ("ws/.perl-lsp.toml", &config(&["lib"])),
+            ("ws/lib/Base.pm", base),
+            ("ws/lib/Extra.pm", extra),
+            ("ws/lib/Mid.pm", "package Mid;\nuse parent 'Base';\nsub mid { 1 }\n1;\n"),
+        ],
+        &["ws/lib/Base.pm", "ws/lib/Extra.pm"],
+    )?;
+    let mid = session.workspace.uri("ws/lib/Mid.pm");
+    session.harness.wait_for_symbol("mid", Some(&mid), Duration::from_secs(10))?;
+    session.definition(caller_path, caller, needle)
+}
+
+/// `use parent` and `push @ISA` in a script add to the parents the module set,
+/// so the module's parents are searched first and both are searched.
+#[test]
+fn parents_added_by_the_script_follow_the_modules_own() -> TestResult {
+    for added in ["use parent 'Extra';", "our @ISA; push @ISA, 'Extra';"] {
+        for (method, expected) in [
+            ("marker", target("ws/lib/Base.pm", 1)),
+            ("base_only", target("ws/lib/Base.pm", 2)),
+            ("extra_only", target("ws/lib/Extra.pm", 4)),
+        ] {
+            let caller = format!("use Mid;\n{{ package Mid; {added} }}\nMid->{method}();\n");
+            assert_eq!(reopened_mid("ws/script.pl", &caller, method)?, expected, "{caller}");
+        }
+    }
+    Ok(())
+}
+
+/// Assigning `@ISA` in the script replaces the module's parents.
+#[test]
+fn parents_assigned_by_the_script_replace_the_modules_own() -> TestResult {
+    let caller = "use Mid;\n{ package Mid; our @ISA = ('Extra'); }\nMid->marker();\n";
+    assert_eq!(reopened_mid("ws/script.pl", caller, "marker")?, target("ws/lib/Extra.pm", 3));
+    Ok(())
+}
+
+/// A second copy of the module is not a script that reopens it: inside that
+/// copy, only its own parents count.
+#[test]
+fn another_copy_of_the_module_keeps_its_own_parents() -> TestResult {
+    let copy = "package Mid;\nuse parent 'Extra';\nsub go { Mid->marker() }\n1;\n";
+    assert_eq!(reopened_mid("ws/old/Mid.pm", copy, "marker")?, target("ws/lib/Extra.pm", 3));
+    Ok(())
+}
+
+/// Perl can't load a module that was never saved, so a call opens the copy on
+/// disk, as the `use` line does. With no copy on disk the unsaved one answers.
+#[test]
+fn an_unsaved_module_does_not_hide_the_one_on_disk() -> TestResult {
+    let mut session = Session::start(
+        &["ws"],
+        &[
+            ("ws/.perl-lsp.toml", &config(&["lib", "a_old"])),
+            ("ws/a_old/Foo/Util.pm", &module("Foo::Util", 2)),
+        ],
+        &["ws/a_old/Foo/Util.pm"],
+    )?;
+    for (path, source) in [
+        ("ws/lib/Foo/Util.pm", module("Foo::Util", 4)),
+        ("ws/lib/Fresh.pm", module("Fresh", 4)),
+        ("ws/other/Fresh.pm", module("Fresh", 2)),
+    ] {
+        let uri = session.workspace.uri(path);
+        session.harness.open(&uri, &source)?;
+        session.harness.wait_for_symbol("marker", Some(&uri), Duration::from_secs(10))?;
+    }
+    let on_disk = target("ws/a_old/Foo/Util.pm", 2);
+    assert_eq!(session.definition("ws/smoke.pl", QUALIFIED, "marker")?, on_disk);
+    let opened = session.definition("ws/use.pl", QUALIFIED, "use Foo::Util")?;
+    assert_eq!(opened, target("ws/a_old/Foo/Util.pm", 0));
+
+    let fresh = "use Fresh;\nFresh::marker();\n";
+    assert_eq!(session.definition("ws/fresh.pl", fresh, "marker")?, target("ws/lib/Fresh.pm", 4));
+    Ok(())
+}
+
 /// A package defined in one file resolves there even off the include path.
 #[test]
 fn a_package_defined_in_one_file_still_resolves() -> TestResult {

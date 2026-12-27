@@ -50,27 +50,39 @@ impl<'a> LoadedModuleSelector<'a> {
             .or_else(|| self.in_module_file(package, candidate_uris))
     }
 
-    /// Indexes of the declarations of `package` that can contribute its parent
-    /// classes, most specific first.
+    /// Files that can declare the parent classes of `package`, as groups of
+    /// indexes in order of preference. The files of one group contribute
+    /// together, in the order Perl runs them.
     ///
     /// Unlike a sub, `@ISA` does not belong to one file: a script that reopens
-    /// a package it loaded keeps the parents set by the module. The calling
-    /// file is therefore followed by the module file, or by index order when
-    /// the include roots do not decide.
-    pub(super) fn parent_sources(&self, package: &str, candidate_uris: &[&str]) -> Vec<usize> {
+    /// a package it loaded adds to, or replaces, the parents set by the module.
+    /// The two are joined only when the include roots name the module file and
+    /// the calling file is not itself a copy of that module. Otherwise the
+    /// calling file answers alone, and another file in index order is used only
+    /// when it declares no parents.
+    pub(super) fn parent_sources(&self, package: &str, candidate_uris: &[&str]) -> Vec<Vec<usize>> {
         let calling_file = self.in_calling_file(candidate_uris);
         let single_file = candidate_uris.iter().all(|uri| Some(uri) == candidate_uris.first());
         let module_file =
-            if single_file { None } else { self.in_module_file(package, candidate_uris) }.or_else(
-                || {
-                    let calling_uri = calling_file.and_then(|index| candidate_uris.get(index));
-                    candidate_uris.iter().position(|uri| Some(uri) != calling_uri)
-                },
-            );
-        calling_file
-            .into_iter()
-            .chain(module_file.filter(|index| Some(*index) != calling_file))
-            .collect()
+            if single_file { None } else { self.in_module_file(package, candidate_uris) };
+        if let (Some(calling), Some(module)) = (calling_file, module_file)
+            && candidate_uris.get(calling) != candidate_uris.get(module)
+            && !self.calling_file_is_a_copy_of(package)
+        {
+            return vec![vec![module, calling]];
+        }
+        let calling_uri = calling_file.and_then(|index| candidate_uris.get(index));
+        let other = module_file
+            .or_else(|| candidate_uris.iter().position(|uri| Some(uri) != calling_uri))
+            .filter(|index| candidate_uris.get(*index) != calling_uri);
+        calling_file.into_iter().chain(other).map(|index| vec![index]).collect()
+    }
+
+    /// Whether the calling file is named like the module file of `package`, so
+    /// it runs in place of the loaded copy instead of reopening it.
+    fn calling_file_is_a_copy_of(&self, package: &str) -> bool {
+        source_path_from_uri(self.inc_context.doc_uri())
+            .is_some_and(|path| path.ends_with(perl_module::module_name_to_path(package)))
     }
 
     fn in_calling_file(&self, candidate_uris: &[&str]) -> Option<usize> {
@@ -82,6 +94,9 @@ impl<'a> LoadedModuleSelector<'a> {
     }
 
     /// The candidate in the first existing module file along the include roots.
+    ///
+    /// An unsaved module does not hide one that exists on disk further along,
+    /// because Perl can't load it yet. It answers only when no root has a file.
     fn in_module_file(&self, package: &str, candidate_uris: &[&str]) -> Option<usize> {
         if !perl_module::is_lookup_safe_module_name(package) {
             return None;
@@ -93,22 +108,21 @@ impl<'a> LoadedModuleSelector<'a> {
         let relative_path = perl_module::module_name_to_path(package);
         let budget = Duration::from_millis(context.resolution_timeout_ms);
         let started = Instant::now();
+        let mut unsaved = None;
         for root in &context.effective_roots {
             // `join` keeps an absolute root as it is.
             let module_file = context.root.join(&root.path).join(&relative_path);
-            if let Some(loaded) =
-                candidates.iter().position(|path| path.as_deref() == Some(module_file.as_path()))
-            {
-                return Some(loaded);
-            }
+            let indexed =
+                candidates.iter().position(|path| path.as_deref() == Some(module_file.as_path()));
             if started.elapsed() >= budget {
-                return None;
+                return unsaved.or(indexed);
             }
             if module_file.is_file() {
-                return position_of_same_file(&candidates, &module_file);
+                return indexed.or_else(|| position_of_same_file(&candidates, &module_file));
             }
+            unsaved = unsaved.or(indexed);
         }
-        None
+        unsaved
     }
 
     /// Move the definition the caller runs to the front, keeping the rest in

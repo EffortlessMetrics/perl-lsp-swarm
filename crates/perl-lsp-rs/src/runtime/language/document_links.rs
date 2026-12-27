@@ -160,6 +160,27 @@ impl LspServer {
         }
     }
 
+    /// The file a module link in the open document at `base_uri` leads to,
+    /// given the `use lib` and `no lib` lines above the link.
+    fn resolve_linked_module(
+        &self,
+        module_name: &str,
+        base_uri: &str,
+        link: &Value,
+    ) -> Option<String> {
+        let start = link.pointer("/range/start")?;
+        let line = u32::try_from(start.get("line")?.as_u64()?).ok()?;
+        let character = u32::try_from(start.get("character")?.as_u64()?).ok()?;
+        let text = self.snapshot_user_answer_text(base_uri)?.text;
+        let offset = self.position_to_offset(&text, line, character);
+        self.resolve_module_to_path_with_doc_at_offset(
+            module_name,
+            Some(&text),
+            Some(base_uri),
+            Some(offset),
+        )
+    }
+
     /// Handle documentLink/resolve request
     ///
     /// Resolves a document link by filling in the target URI based on the data field.
@@ -206,10 +227,14 @@ impl LspServer {
                         // without it still resolve against the whole workspace.
                         let base_uri = data_obj.get("baseUri").and_then(|u| u.as_str());
 
-                        // Try to resolve module to local file
-                        if let Some(target) =
-                            self.resolve_module_to_path_with_doc(module_name, None, base_uri)
-                        {
+                        // Try to resolve module to local file, first with the `use lib`
+                        // lines in effect at the link, as go-to-definition does.
+                        let target = base_uri
+                            .and_then(|uri| self.resolve_linked_module(module_name, uri, &link))
+                            .or_else(|| {
+                                self.resolve_module_to_path_with_doc(module_name, None, base_uri)
+                            });
+                        if let Some(target) = target {
                             link["target"] = json!(target);
                         } else {
                             // Fallback to MetaCPAN
