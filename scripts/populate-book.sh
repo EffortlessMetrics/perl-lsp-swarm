@@ -81,6 +81,7 @@ rewrite_book_links() {
         -e "s#](\.\./explanation/#](${repo}/docs/explanation/#g" \
         -e "s#](\.\./INDEX\.md#](${repo}/docs/INDEX.md#g" \
         -e "s#](\.\./\.ci/#](${repo}/.ci/#g" \
+        -e "s#](\.\./\.\./\.\./\.ci/flaky-tests\.json)#](${repo}/.ci/flaky-tests.json)#g" \
         -e "s#](\.\./crates/#](${repo}/crates/#g" \
         -e "s#](\.\./CLAUDE\.md#](${repo}/CLAUDE.md#g" \
         -e "s#](\.\./CONTRIBUTING\.md#](${repo}/CONTRIBUTING.md#g" \
