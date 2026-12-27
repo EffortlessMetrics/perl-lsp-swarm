@@ -73,7 +73,7 @@ impl LspServer {
     }
 
     /// Like [`Self::respell_open_document_uris`], but a URI string equal to
-    /// one in `keep` is already the client's own spelling and stays as it is.
+    /// one in `keep` that names a closed file stays as it is.
     /// A workspace diagnostic tombstone echoes the URI the client sent in
     /// `previousResultIds`; a folder spelling must not replace it.
     pub(crate) fn respell_open_document_uris_keeping(&self, value: &mut Value, keep: &[String]) {
@@ -142,7 +142,14 @@ impl LspServer {
                 for (name, field) in fields.iter_mut() {
                     match field {
                         Value::String(uri) if name == "uri" || name == "targetUri" => {
-                            if keep.contains(uri) {
+                            // An echoed URI is kept only for a closed file
+                            // (a tombstone); an open document always answers
+                            // in the spelling it was opened with.
+                            if keep.contains(uri)
+                                && self
+                                    .open_document_client_uri(&self.normalize_uri_key(uri))
+                                    .is_none()
+                            {
                                 continue;
                             }
                             if let Some(client_uri) = self.client_spelling(uri, folders)
