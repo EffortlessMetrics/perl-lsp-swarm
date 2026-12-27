@@ -1,0 +1,11 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: >-
+  Files covered by a `.gitignore` inside a symlinked library folder are no
+  longer indexed.
+time: 2026-12-27T00:00:00Z
+custom:
+  PR: "18941"
+  Slug: linked-library-own-ignores
+  Breaking: "no"

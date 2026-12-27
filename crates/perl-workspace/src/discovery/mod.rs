@@ -16,7 +16,7 @@ use crate::ignore::path_contains_skipped_component_with_extra;
 use perl_parser_core::source_file::{
     is_perl_source_bytes, is_perl_source_extension, is_perl_source_path,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::Component;
@@ -537,7 +537,8 @@ fn cached_git_paths(root: &Path) -> std::io::Result<HashSet<PathBuf>> {
 /// one such path ends the whole batch. Point Git at a work tree without the
 /// link, its own Git directory, so that it only matches names. The first query
 /// applies `info/exclude` and the user's excludes file; the second applies the
-/// workspace root's `.gitignore`. A `.gitignore` further down is not consulted.
+/// workspace root's `.gitignore`. [`linked_gitignore_matches`] adds the rules
+/// that sit inside the linked folder.
 fn git_ignored_paths(root: &Path, link: &Path, paths: &[PathBuf]) -> HashSet<PathBuf> {
     let relative_paths: Vec<PathBuf> = paths
         .iter()
@@ -555,7 +556,76 @@ fn git_ignored_paths(root: &Path, link: &Path, paths: &[PathBuf]) -> HashSet<Pat
     if root_rules.is_file() {
         ignored.extend(matching_exclude_rules(&git_dir, Some(&root_rules), link, &relative_paths));
     }
+    ignored.extend(linked_gitignore_matches(root, &git_dir, &relative_paths));
     ignored
+}
+
+/// Return the paths that a `.gitignore` inside their linked folder ignores.
+///
+/// Each query uses the folder behind the last link on the path as its work
+/// tree, so Git finds and ranks the `.gitignore` files there itself. Exclude
+/// files outside that folder are written for the workspace root, so their
+/// matches do not count here.
+fn linked_gitignore_matches(
+    root: &Path,
+    git_dir: &Path,
+    relative_paths: &[PathBuf],
+) -> HashSet<PathBuf> {
+    let mut links = HashMap::new();
+    let mut by_link: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for path in relative_paths {
+        let Some(link) = path.parent().and_then(|parent| last_link(root, parent, &mut links))
+        else {
+            continue;
+        };
+        if let Ok(inner) = path.strip_prefix(&link) {
+            by_link.entry(link.clone()).or_default().push(inner.to_path_buf());
+        }
+    }
+
+    let mut ignored = HashSet::new();
+    for (link, inner_paths) in by_link {
+        let Ok(work_tree) = root.join(&link).canonicalize() else {
+            continue;
+        };
+        let mut command = std::process::Command::new("git");
+        command.arg("--git-dir").arg(git_dir).arg("--work-tree").arg(&work_tree);
+        command.args(["check-ignore", "-z", "--stdin", "--no-index", "--verbose"]);
+        command.current_dir(&work_tree);
+        let queries: Vec<&Path> = inner_paths.iter().map(PathBuf::as_path).collect();
+        for found in check_ignore_matches(command, &queries) {
+            if found.rule_file.is_relative()
+                && found.rule_file.ends_with(".gitignore")
+                && !found.rule.starts_with(b"!")
+            {
+                ignored.insert(link.join(found.path));
+            }
+        }
+    }
+    ignored
+}
+
+/// The longest prefix of `directory` that is a symlink, remembering each answer.
+fn last_link(
+    root: &Path,
+    directory: &Path,
+    known: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> Option<PathBuf> {
+    if directory.as_os_str().is_empty() {
+        return None;
+    }
+    if let Some(link) = known.get(directory) {
+        return link.clone();
+    }
+    let is_link = std::fs::symlink_metadata(root.join(directory))
+        .is_ok_and(|metadata| metadata.file_type().is_symlink());
+    let link = if is_link {
+        Some(directory.to_path_buf())
+    } else {
+        directory.parent().and_then(|parent| last_link(root, parent, known))
+    };
+    known.insert(directory.to_path_buf(), link.clone());
+    link
 }
 
 fn absolute_git_dir(root: &Path) -> Option<PathBuf> {
@@ -589,24 +659,53 @@ fn matching_exclude_rules(
         setting.push(excludes_file);
         command.arg("-c").arg(setting);
     }
-    let mut child = match command
-        .args(["check-ignore", "-z", "--stdin", "--no-index", "--verbose"])
-        .current_dir(git_dir)
+    command.args(["check-ignore", "-z", "--stdin", "--no-index", "--verbose"]).current_dir(git_dir);
+    let link_as_directory = link.join("");
+    let queries: Vec<&Path> = [link, link_as_directory.as_path()]
+        .into_iter()
+        .chain(relative_paths.iter().map(PathBuf::as_path))
+        .collect();
+
+    let mut ignored = HashSet::new();
+    for found in check_ignore_matches(command, &queries) {
+        // A rule that re-includes the path is reported too.
+        if found.rule.starts_with(b"!") {
+            continue;
+        }
+        let covers_link = found.path == link.as_os_str()
+            || (found.path == link_as_directory.as_os_str() && found.rule.ends_with(b"/"));
+        if covers_link {
+            return HashSet::new();
+        }
+        ignored.insert(PathBuf::from(found.path));
+    }
+    ignored
+}
+
+/// One path that a rule matched, with the rule and the file that holds it.
+struct CheckIgnoreMatch {
+    rule_file: PathBuf,
+    rule: Vec<u8>,
+    path: OsString,
+}
+
+/// Feed paths to a prepared `git check-ignore --stdin -z --verbose` and return
+/// its matches, or none when it could not run.
+fn check_ignore_matches(
+    mut command: std::process::Command,
+    queries: &[&Path],
+) -> Vec<CheckIgnoreMatch> {
+    let Ok(mut child) = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return HashSet::new(),
+    else {
+        return Vec::new();
     };
     let Some(mut stdin) = child.stdin.take() else {
-        return HashSet::new();
+        return Vec::new();
     };
-    let link_as_directory = link.join("");
-    let queries = [link, link_as_directory.as_path()]
-        .into_iter()
-        .chain(relative_paths.iter().map(PathBuf::as_path));
     // Feed from a thread: Git answers while it reads, and a large linked tree
     // would otherwise fill both pipes and block each side.
     let output = std::thread::scope(|scope| {
@@ -623,26 +722,20 @@ fn matching_exclude_rules(
         child.wait_with_output()
     });
     let Ok(output) = output else {
-        return HashSet::new();
+        return Vec::new();
     };
 
     // Each match is four fields: the rule's file, its line, the rule and the path.
     let fields: Vec<&[u8]> = output.stdout.split(|byte| *byte == b'\0').collect();
-    let mut ignored = HashSet::new();
-    for [_, _, rule, path] in fields.as_chunks::<4>().0 {
-        let path = bytes_to_os_string(path);
-        // A rule that re-includes the path is reported too.
-        if rule.starts_with(b"!") {
-            continue;
-        }
-        let covers_link = path == link.as_os_str()
-            || (path == link_as_directory.as_os_str() && rule.ends_with(b"/"));
-        if covers_link {
-            return HashSet::new();
-        }
-        ignored.insert(PathBuf::from(path));
-    }
-    ignored
+    let (records, _) = fields.as_chunks::<4>();
+    records
+        .iter()
+        .map(|[rule_file, _, rule, path]| CheckIgnoreMatch {
+            rule_file: PathBuf::from(bytes_to_os_string(rule_file)),
+            rule: rule.to_vec(),
+            path: bytes_to_os_string(path),
+        })
+        .collect()
 }
 
 fn is_allowed_link_target(root: &Path, link: &Path, allowlist: &DiscoveryIncludeAllowlist) -> bool {
