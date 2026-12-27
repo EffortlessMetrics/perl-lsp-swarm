@@ -546,6 +546,7 @@ impl LspServer {
                         parse_worker::DocumentsHandle(Arc::clone(&self.documents));
                     let normalized_uri_owned = normalized_uri.clone();
                     let indexing_transition_lock = Arc::clone(&self.indexing_transition_lock);
+                    let indexing_in_progress = Arc::clone(&self.indexing_in_progress);
                     let task_counter = Arc::clone(&self.pending_index_task_count);
                     task_counter.fetch_add(1, Ordering::SeqCst);
 
@@ -592,10 +593,21 @@ impl LspServer {
                                 // attach -- NOT by this workspace-index
                                 // commit. Workspace-index lifecycle
                                 // bookkeeping below stays here.
-                                if matches!(
-                                    coordinator_clone.state(),
-                                    IndexState::Building { phase: IndexPhase::Idle, .. }
-                                ) {
+                                // A claimed workspace scan owns the Ready
+                                // transition. Until its thread has moved the
+                                // coordinator to Scanning, the phase is still
+                                // Idle; promoting a one-file index to Ready
+                                // here would let cross-file readers skip the
+                                // readiness wait and answer from this file
+                                // alone. The slot is claimed and released under
+                                // `indexing_transition_lock`, so check it there.
+                                let _transition = indexing_transition_lock.lock();
+                                if !indexing_in_progress.load(Ordering::Acquire)
+                                    && matches!(
+                                        coordinator_clone.state(),
+                                        IndexState::Building { phase: IndexPhase::Idle, .. }
+                                    )
+                                {
                                     let symbol_count = workspace_index.symbol_count();
                                     let file_count = workspace_index.file_count();
                                     coordinator_clone.transition_to_ready(file_count, symbol_count);

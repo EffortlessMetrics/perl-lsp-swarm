@@ -4,18 +4,14 @@
 //! 1. Crate/file/item `allow`/`expect` attributes naming `clippy::collapsible_if`,
 //!    including those nested in `cfg_attr`. Clippy `--all-targets` is silent if
 //!    the blanket returns; this scan is the discriminator that still fails.
-//! 2. `cargo clippy -p perl-parser --all-targets --features incremental` with
-//!    `--cap-lints=allow` and `--force-warn`, which pierces allows and fails if
-//!    any live site remains without treating unrelated workspace denials as
-//!    occupancy. `--features incremental` is required because workspace
-//!    `clippy_full` compiles this crate with that feature via xtask. An
-//!    unsuccessful Clippy run with no matching hits is an instrument failure,
-//!    not a clean occupancy.
+//! 2. Live sites. The merge queue's `lint:collapsible-if` obligation runs
+//!    `cargo clippy -p perl-parser --all-targets --features incremental` and
+//!    denies this lint alone. The scan above keeps any allow from hiding a site.
+//!    It ran here as nested Cargo until the queue refused that in prepared tests.
 //!
 //! Scanner literals and comments containing the lint name do not count as occupancy.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const LINT: &str = "clippy::collapsible_if";
 
@@ -252,98 +248,6 @@ fn crate_rs_files() -> Vec<PathBuf> {
     files
 }
 
-fn json_quoted_after(haystack: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{key}\":\"");
-    let start = haystack.find(&pat)? + pat.len();
-    let rest = haystack.get(start..)?;
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
-}
-
-fn clippy_hits_from_stdout(stdout: &str) -> Vec<String> {
-    let mut hits = Vec::new();
-    for line in stdout.lines() {
-        if !line.contains("compiler-message") || !line.contains(LINT) {
-            continue;
-        }
-        if json_quoted_after(line, "reason").as_deref() != Some("compiler-message") {
-            continue;
-        }
-        let has_lint =
-            line.contains(&format!("\"{LINT}\"")) || line.contains(&format!("\"code\":\"{LINT}\""));
-        if !has_lint {
-            continue;
-        }
-        let file = json_quoted_after(line, "file_name").unwrap_or_else(|| "?".to_string());
-        if !file.contains("perl-parser") {
-            continue;
-        }
-        let line_no = line
-            .split("\"line_start\":")
-            .nth(1)
-            .and_then(|rest| {
-                rest.chars()
-                    .take_while(|ch| ch.is_ascii_digit())
-                    .collect::<String>()
-                    .parse::<u64>()
-                    .ok()
-            })
-            .unwrap_or(0);
-        hits.push(format!("{file}:{line_no}"));
-    }
-    hits.sort();
-    hits.dedup();
-    hits
-}
-
-fn clippy_hits_from_parts(
-    success: bool,
-    stdout: &str,
-    stderr: &str,
-) -> Result<Vec<String>, String> {
-    let hits = clippy_hits_from_stdout(stdout);
-    if !hits.is_empty() {
-        return Ok(hits);
-    }
-    if success {
-        return Ok(hits);
-    }
-    let detail = stderr.trim();
-    Err(if detail.is_empty() {
-        "cargo clippy exited unsuccessfully with no collapsible_if hits".to_string()
-    } else {
-        format!("cargo clippy exited unsuccessfully with no collapsible_if hits; stderr:\n{detail}")
-    })
-}
-
-fn clippy_collapsible_if_hits() -> Result<Vec<String>, String> {
-    let output = Command::new(env!("CARGO"))
-        .args([
-            "clippy",
-            "-p",
-            "perl-parser",
-            "--all-targets",
-            "--features",
-            "incremental",
-            "--locked",
-            "--no-deps",
-            "--message-format=json",
-            "--",
-            // Occupancy must not fail on unrelated workspace denials in other
-            // targets (`expect_used`, `print_stdout`, `missing_docs`).
-            // `--force-warn` still emits collapsible_if through this cap.
-            "--cap-lints=allow",
-            "--force-warn",
-            LINT,
-        ])
-        .output()
-        .map_err(|error| format!("failed to spawn cargo clippy: {error}"))?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    clippy_hits_from_parts(output.status.success(), &stdout, &stderr)
-}
-
 #[test]
 fn crate_level_allow_fixture_is_detected() {
     let with_blanket = r#"
@@ -485,68 +389,4 @@ fn lib_rs_crate_allow_list_does_not_name_collapsible_if() {
         !allow_attrs_name_collapsible_if(lib),
         "crates/perl-parser/src/lib.rs crate-level allow list must not name clippy::collapsible_if"
     );
-}
-
-fn sample_compiler_message(file: &str, line: u64) -> String {
-    format!(
-        r#"{{"reason":"compiler-message","message":{{"code":{{"code":"{LINT}"}},"spans":[{{"file_name":"{file}","line_start":{line}}}]}}}}"#
-    )
-}
-
-#[test]
-fn unsuccessful_clippy_without_hits_is_instrument_failure() {
-    let result = clippy_hits_from_parts(false, "", "error: failed to run rustc");
-    assert!(
-        result.is_err(),
-        "unsuccessful clippy with no hits must not report clean occupancy; {result:?}"
-    );
-    if let Err(msg) = result {
-        assert!(
-            msg.contains("unsuccessfully"),
-            "instrument failure must name unsuccessful clippy, got: {msg}"
-        );
-        assert!(
-            msg.contains("failed to run rustc"),
-            "instrument failure must surface stderr, got: {msg}"
-        );
-    }
-}
-
-#[test]
-fn unsuccessful_clippy_with_hits_still_reports_occupancy() {
-    let stdout = sample_compiler_message("crates/perl-parser/src/lib.rs", 10);
-    let result = clippy_hits_from_parts(false, &stdout, "error: aborting due to previous error");
-    assert!(
-        result.is_ok(),
-        "remaining collapsible_if hits must still occupy when clippy fails: {result:?}"
-    );
-    if let Ok(hits) = result {
-        assert_eq!(hits, vec!["crates/perl-parser/src/lib.rs:10".to_string()]);
-    }
-}
-
-#[test]
-fn successful_clippy_without_hits_is_clean() {
-    let result = clippy_hits_from_parts(true, "", "");
-    assert!(result.is_ok(), "successful empty oracle must not be instrument failure: {result:?}");
-    if let Ok(hits) = result {
-        assert!(hits.is_empty(), "successful empty oracle must be clean, got {hits:?}");
-    }
-}
-
-fn assert_no_collapsible_if_hits(result: Result<Vec<String>, String>) {
-    let hits = match result {
-        Ok(hits) => hits,
-        Err(error) => vec![format!("instrument-failure: {error}")],
-    };
-    assert!(
-        hits.is_empty(),
-        "cargo clippy -p perl-parser --all-targets --features incremental still hits collapsible_if:\n{}",
-        hits.join("\n")
-    );
-}
-
-#[test]
-fn clippy_all_targets_has_no_collapsible_if_hits() {
-    assert_no_collapsible_if_hits(clippy_collapsible_if_hits());
 }
