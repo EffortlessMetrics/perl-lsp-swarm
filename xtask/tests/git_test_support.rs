@@ -329,3 +329,23 @@ pub fn add_and_commit(repo: &Path, files: &[(&str, &str)], message: &str) -> Res
     git_cmd(&["commit", "-m", message], Some(repo))?;
     Ok(())
 }
+
+/// The file is also a Cargo test target of its own, and the queue refuses a
+/// suite with no cases, so the core of the contract is checked here.
+#[test]
+fn identical_fixtures_share_one_commit_identity() -> Result<()> {
+    let commit = || -> Result<String> {
+        let base = tempfile::tempdir()?;
+        let hermetic = HermeticGit::at(base.path())?;
+        let repo = base.path().join("repo");
+        hermetic.init_repo(&repo)?;
+        fs::write(repo.join("subject.txt"), "same bytes\n")?;
+        hermetic.git(&repo, &["add", "subject.txt"])?;
+        hermetic.git(&repo, &["commit", "--quiet", "-m", "fixture"])?;
+        Ok(hermetic.git(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
+    };
+    let first = commit()?;
+    assert_eq!(first.len(), 40, "fixture identities are pinned to SHA-1");
+    assert_eq!(first, commit()?);
+    Ok(())
+}
