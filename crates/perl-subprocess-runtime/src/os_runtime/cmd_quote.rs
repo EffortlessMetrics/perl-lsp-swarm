@@ -73,7 +73,8 @@ pub(crate) fn windows_quote_for_cmd(arg: &str) -> String {
 /// restarts pairing at that closing `%`, so in `%undefined%TEMP%` the second
 /// span is `TEMP` and does expand (verified against real cmd.exe). The `is_defined`
 /// parameter is injected so the scan stays a pure, cross-platform-testable
-/// function; production passes `|name| std::env::var_os(name).is_some()`.
+/// function; production passes a lookup that also accepts the names cmd.exe
+/// supplies itself (`invocation.rs`, #17437).
 pub(crate) fn windows_has_expandable_percent_ref(
     arg: &str,
     is_defined: impl Fn(&str) -> bool,
