@@ -15,7 +15,9 @@ use perl_parser_core::Node;
 use perl_parser_core::NodeKind;
 use perl_parser_core::position::{Position, Range};
 use perl_parser_core::syntax::source_context::{SourceRegionIndex, SourceRegionKind};
-use perl_pragma::PragmaTracker;
+use perl_pragma::{
+    PragmaTracker, parse_perl_version, version_implies_strict, version_implies_warnings,
+};
 use perl_semantic_analyzer::scope_analyzer::{IssueKind, ScopeAnalyzer, ScopeIssue};
 
 mod native_contract;
@@ -2548,10 +2550,22 @@ fn split_sigil(name: &str) -> (&str, &str) {
 /// Use the accepted parse, so documentation and literal payload cannot act
 /// as imports. Preserve the existing coarse file-presence policy: an import
 /// in a nested scope still counts; effective lexical state belongs to the
-/// canonical pragma-fact migration (#6981).
+/// canonical pragma-fact migration (#6981). `use VERSION` counts when that
+/// version turns the pragma on, as the built-in PL100/PL101 rows already hold.
 fn has_use_statement(ast: &Node, feature: &str) -> bool {
-    matches!(&ast.kind, NodeKind::Use { module, .. } if module == feature)
+    matches!(&ast.kind, NodeKind::Use { module, .. }
+        if module == feature || version_provides_pragma(module, feature))
         || ast.children().into_iter().any(|child| has_use_statement(child, feature))
+}
+
+/// Whether `use VERSION;` with this version literal enables `feature`.
+fn version_provides_pragma(version: &str, feature: &str) -> bool {
+    let implied = match feature {
+        "strict" => version_implies_strict,
+        "warnings" => version_implies_warnings,
+        _ => return false,
+    };
+    parse_perl_version(version).is_some_and(implied)
 }
 
 /// Whether a Test2 bundle in `content` provides the named pragma
@@ -3559,6 +3573,24 @@ mod tests {
             let ast = parse_source(source);
             let ctx = CriticContext::new(source, &ast, &config);
             assert_eq!(registry.check(&ctx).len(), expected_count, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn native_require_use_rules_accept_versions_that_enable_the_pragma() {
+        let config = CriticConfig::default();
+        let strict = NativeCriticRegistry::with_rules(vec![Box::new(RequireUseStrictRule)]);
+        let warnings = NativeCriticRegistry::with_rules(vec![Box::new(RequireUseWarningsRule)]);
+        for (source, missing_strict, missing_warnings) in [
+            ("use v5.10;\nmy $x = 1;\n", 1, 1),
+            ("use v5.12;\nmy $x = 1;\n", 0, 1),
+            ("use 5.012;\nmy $x = 1;\n", 0, 1),
+            ("use v5.36;\nmy $x = 1;\n", 0, 0),
+        ] {
+            let ast = parse_source(source);
+            let ctx = CriticContext::new(source, &ast, &config);
+            assert_eq!(strict.check(&ctx).len(), missing_strict, "strict: {source:?}");
+            assert_eq!(warnings.check(&ctx).len(), missing_warnings, "warnings: {source:?}");
         }
     }
 

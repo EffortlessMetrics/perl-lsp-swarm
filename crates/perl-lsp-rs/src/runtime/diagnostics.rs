@@ -16,7 +16,9 @@ use super::{
     json, source_path_from_uri,
     types::best_workspace_folder_for_doc,
 };
-use crate::features::diagnostics::overlap::{codes_collapse_pair, is_native_critic_code};
+use crate::features::diagnostics::overlap::{
+    codes_collapse_pair, drop_absorbed_rows, is_native_critic_code,
+};
 use crate::features::diagnostics::report_identity::{
     DiagnosticProjectionFragment, PullPositionEncoding, PullReportResultId, compose_report_identity,
 };
@@ -2149,6 +2151,13 @@ impl LspServer {
                 // same answer decide Critic result-ID reuse.
                 let critic_identity =
                     self.finalize_workspace_critic_transaction(&mut diagnostics, pending_critic);
+                // Transport parity with push and `textDocument/diagnostic`
+                // (#5088, #17241 F2): collapse the native↔built-in overlap pairs
+                // the other two transports collapse before publication, so a
+                // fact reported once on push or pull is not double-reported
+                // here. The pair predicate keeps two genuinely distinct `PL*`
+                // rows that merely share a range and severity.
+                dedup_overlapping_diagnostics(&mut diagnostics);
                 let result_id_json = critic_identity
                     .result_id
                     .as_ref()
@@ -2634,16 +2643,21 @@ fn dedup_overlapping_diagnostics(diagnostics: &mut Vec<perl_lsp_rs_core::provide
             is_native_critic_code(b.code.as_deref()),
         ))
     });
-    // Only collapse pairs where exactly one is a native-critic code — this
-    // eliminates the native-critic↔built-in-lint overlap (e.g.
-    // native.testing.require_use_strict vs PL100) without collapsing two
-    // distinct PL* codes that happen to share range+severity (e.g. PL100
-    // MissingStrict vs PL101 MissingWarnings, both at (0,0) Warning).
-    diagnostics.dedup_by(|a, b| {
-        a.range == b.range
-            && a.severity == b.severity
-            && codes_collapse_pair(a.code.as_deref(), b.code.as_deref())
-    });
+    // Drop a native row only when its own built-in twin is in the group (e.g.
+    // native.testing.require_use_strict and PL100). A coincident row for another
+    // fact (PL100 vs PL101, or PL401 vs an unchecked open) stays.
+    let absorbed = diagnostics
+        .chunk_by(|a, b| a.range == b.range && a.severity == b.severity)
+        .flat_map(|group| {
+            group.iter().map(|row| {
+                group.iter().any(|twin| {
+                    is_native_critic_code(row.code.as_deref())
+                        && codes_collapse_pair(row.code.as_deref(), twin.code.as_deref())
+                })
+            })
+        })
+        .collect();
+    drop_absorbed_rows(diagnostics, absorbed);
 }
 
 /// Determine the diagnostic source based on the code.
@@ -5341,6 +5355,214 @@ mod tests {
     }
 
     #[test]
+    fn workspace_diagnostic_collapses_native_builtin_overlap_like_push_and_pull()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // #17241 F2 transport parity: `workspace/diagnostic` is a third
+        // production route over the same accepted generation. Push collapses the
+        // native↔built-in overlap before publication and `textDocument/diagnostic`
+        // collapses the same pairs, so this route must not double-report a fact
+        // the other two report once.
+        use crate::features::diagnostics::{PullCriticOutcome, PullDiagnosticsProvider};
+
+        let (server, _buf) = make_server_with_capture();
+        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
+        server.test_configure_native_critic_profile("strict");
+        let uri = "file:///workspace_overlap_collapse_test.pl";
+        let text = "#!/usr/bin/perl\nprint \"OK\\n\";\n";
+        server.test_handle_did_open(Some(json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "perl",
+                "version": 1,
+                "text": text
+            }
+        })))?;
+
+        // Non-vacuity: the native critic really evaluated this text and emitted
+        // both twins, so their absence from the report below is the collapse and
+        // not an unevaluated critic.
+        let critic_context = PullDiagnosticsOrchestrator::new().build_context(&server, uri)?;
+        let outcome = PullDiagnosticsProvider::new().critic_outcome_for_document(
+            &uri.parse::<lsp_types::Uri>()?,
+            text,
+            &critic_context,
+            None,
+        );
+        let PullCriticOutcome::Current(rows) = outcome else {
+            return Err("expected a current native critic outcome".into());
+        };
+        let finding_codes: Vec<String> =
+            rows.iter().map(|row| row.finding.public_code().to_string()).collect();
+        assert!(
+            finding_codes.iter().any(|code| code == "native.testing.require_use_strict")
+                && finding_codes.iter().any(|code| code == "native.testing.require_use_warnings"),
+            "precondition: the native critic emitted both pragma twins: {finding_codes:?}"
+        );
+
+        let report = server
+            .handle_workspace_diagnostic(Some(json!({
+                "identifier": "perl-lsp",
+                "previousResultIds": []
+            })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let items = report["items"].as_array().ok_or("workspace diagnostic items missing")?;
+        let file_report = items
+            .iter()
+            .find(|item| item["uri"].as_str() == Some(uri))
+            .ok_or("workspace diagnostic report missing opened document")?;
+        let diagnostics =
+            file_report["items"].as_array().ok_or("workspace diagnostic report missing items")?;
+
+        let native_rows: Vec<&Value> = diagnostics
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic["code"].as_str().is_some_and(|code| code.starts_with("native."))
+            })
+            .collect();
+        assert!(
+            native_rows.is_empty(),
+            "workspace diagnostics must not double-report a native twin beside its built-in row: {diagnostics:#?}"
+        );
+
+        // The same document over `textDocument/diagnostic` must report the same
+        // facts, one row each.
+        let pull = server
+            .handle_document_diagnostic(Some(json!({ "textDocument": { "uri": uri } })))?
+            .ok_or("document diagnostic response missing")?;
+        let pull_items = pull["items"].as_array().ok_or("document diagnostic items missing")?;
+        let mut workspace_codes: Vec<String> = diagnostics
+            .iter()
+            .filter_map(|diagnostic| diagnostic["code"].as_str().map(str::to_string))
+            .collect();
+        let mut pull_codes: Vec<String> = pull_items
+            .iter()
+            .filter_map(|diagnostic| diagnostic["code"].as_str().map(str::to_string))
+            .collect();
+        workspace_codes.sort();
+        pull_codes.sort();
+        assert_eq!(
+            workspace_codes, pull_codes,
+            "workspace and document pull must report the same facts"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn every_route_keeps_the_open_facts_pl401_does_not_state()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, buf) = make_server_with_capture();
+        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
+        server.test_configure_native_critic_profile("strict");
+        let uri = "file:///open_facts_test.pl";
+        server.test_handle_did_open(Some(json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "perl",
+                "version": 1,
+                "text": "use strict;\nuse warnings;\nopen(my $fh, \"ls |\");\nprint <$fh>;\n"
+            }
+        })))?;
+        server.publish_diagnostics(uri);
+        let open_codes = |rows: &[Value]| {
+            let mut codes: Vec<String> = rows
+                .iter()
+                .filter(|row| row["range"]["start"]["line"] == json!(2))
+                .filter_map(|row| row["code"].as_str().map(str::to_string))
+                .filter(|code| code == "PL401" || code.starts_with("native.io."))
+                .collect();
+            codes.sort();
+            codes
+        };
+        let expected = ["PL401", "native.io.pipe_open", "native.io.unchecked_open_close"];
+
+        let pull = server
+            .handle_document_diagnostic(Some(json!({ "textDocument": { "uri": uri } })))?
+            .ok_or("document diagnostic response missing")?;
+        assert_eq!(open_codes(pull["items"].as_array().ok_or("pull items missing")?), expected);
+
+        let report = server
+            .handle_workspace_diagnostic(Some(json!({ "previousResultIds": [] })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let file = report["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["uri"] == json!(uri)))
+            .ok_or("workspace report missing the document")?;
+        assert_eq!(
+            open_codes(file["items"].as_array().ok_or("workspace items missing")?),
+            expected
+        );
+
+        // Dropping the server flushes the outbound writer.
+        drop(server);
+        let captured = String::from_utf8_lossy(&buf.lock()).into_owned();
+        assert!(
+            expected.iter().all(|code| captured.contains(&format!("\"{code}\""))),
+            "push must publish the same facts: {captured}"
+        );
+        assert!(
+            !captured.contains("native.io.two_arg_open"),
+            "push must collapse the PL401 twin: {captured}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_diagnostic_keeps_two_distinct_builtin_facts_at_one_range_and_severity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The collapse must never lose a genuinely distinct fact. PL100 (missing
+        // strict) and PL101 (missing warnings) are two different facts that share
+        // one insertion point and one severity, so both must survive; a
+        // (range, severity)-only dedup would drop one of them.
+        let (server, _buf) = make_server_with_capture();
+        server.test_configure_critic_engine(perl_lsp_rs_core::config::CriticEngine::Native);
+        server.test_configure_native_critic_profile("strict");
+        let uri = "file:///workspace_overlap_distinct_test.pl";
+        server.test_handle_did_open(Some(json!({
+            "textDocument": {
+                "uri": uri,
+                "languageId": "perl",
+                "version": 1,
+                "text": "#!/usr/bin/perl\nprint \"OK\\n\";\n"
+            }
+        })))?;
+
+        let report = server
+            .handle_workspace_diagnostic(Some(json!({
+                "identifier": "perl-lsp",
+                "previousResultIds": []
+            })))?
+            .ok_or("workspace diagnostic response missing")?;
+        let items = report["items"].as_array().ok_or("workspace diagnostic items missing")?;
+        let file_report = items
+            .iter()
+            .find(|item| item["uri"].as_str() == Some(uri))
+            .ok_or("workspace diagnostic report missing opened document")?;
+        let diagnostics =
+            file_report["items"].as_array().ok_or("workspace diagnostic report missing items")?;
+
+        let strict: Vec<&Value> =
+            diagnostics.iter().filter(|diagnostic| diagnostic["code"] == json!("PL100")).collect();
+        let warnings: Vec<&Value> =
+            diagnostics.iter().filter(|diagnostic| diagnostic["code"] == json!("PL101")).collect();
+        assert_eq!(
+            strict.len(),
+            1,
+            "the missing-strict fact must survive exactly once: {diagnostics:#?}"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "the missing-warnings fact must survive exactly once: {diagnostics:#?}"
+        );
+        assert_eq!(
+            strict[0]["range"], warnings[0]["range"],
+            "both facts share one insertion range, so only the code pair may separate them"
+        );
+        assert_eq!(strict[0]["severity"], warnings[0]["severity"], "both facts share one severity");
+        Ok(())
+    }
+
+    #[test]
     fn native_critic_overlap_rows_stay_distinct_per_reviewed_shape() {
         // #11918: `qx` and backtick are two reviewed PL601 shapes; each keeps
         // its own logical row (qx merges with the native qx alias, backtick
@@ -5526,40 +5748,44 @@ system($path);
         let diagnostics =
             file_report["items"].as_array().ok_or("workspace diagnostic report missing items")?;
 
+        // #17241 F2 parity: the live `workspace/diagnostic` route applies the
+        // same native↔built-in overlap collapse push and `textDocument/diagnostic`
+        // apply, so a fact the other two transports report once is not reported
+        // twice here. Each collapsed native finding still reaches the client as
+        // its built-in twin at the same range and severity.
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.testing.require_use_strict")
-                    && diag["source"].as_str() == Some("perl-lsp")
-            }),
-            "native critic engine should add native strict finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL100")),
+            "the native strict fact must reach workspace diagnostics as its PL100 twin: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.testing.require_use_warnings")
-                    && diag["source"].as_str() == Some("perl-lsp")
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL101")),
+            "the native warnings fact must reach workspace diagnostics as its PL101 twin: {report}"
+        );
+        assert!(
+            !diagnostics.iter().any(|diag| {
+                diag["code"].as_str() == Some("native.testing.require_use_strict")
+                    || diag["code"].as_str() == Some("native.testing.require_use_warnings")
             }),
-            "native critic engine should add native warnings finding to workspace diagnostics: {report}"
+            "workspace diagnostics must not double-report a native pragma twin beside its built-in row: {report}"
         );
         // Workspace rows resolve category and documentation through the same
-        // owning registries as push/pull (#17241): the native strict row
-        // carries its critic-identity category and its PL100 alias page.
+        // owning registries as push/pull (#17241): a surviving native row
+        // carries its critic-identity category and its alias documentation page.
         assert!(
             diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.testing.require_use_strict")
+                diag["code"].as_str() == Some("native.io.bareword_filehandle")
                     && diag["data"]["category"].as_str() == Some("Syntax")
                     && diag["codeDescription"]["href"].as_str()
-                        == Some("https://docs.perl-lsp.org/errors/PL100")
+                        == Some("https://docs.perl-lsp.org/errors/PL400")
             }),
             "workspace native row must carry wire category and codeDescription: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.common.assignment_in_condition")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str()
-                        == Some("Assignment in condition - did you mean '=='?")
-            }),
-            "native critic engine should add native assignment-in-condition finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL403"))
+                && !diagnostics.iter().any(|diag| {
+                    diag["code"].as_str() == Some("native.common.assignment_in_condition")
+                }),
+            "the native assignment-in-condition fact must reach workspace diagnostics once, as PL403: {report}"
         );
         // #11918: the literal-undef comparison merges into one logical row
         // presented with the built-in spelling; the native spelling rides
@@ -5613,29 +5839,26 @@ system($path);
             "native critic engine should add native bareword filehandle finding to workspace diagnostics: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.io.two_arg_open")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str()
-                        == Some("Two-argument open should use an explicit mode")
-            }),
-            "native critic engine should add native two-arg open finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL401"))
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag["code"].as_str() == Some("native.io.two_arg_open")),
+            "the native two-arg open fact must reach workspace diagnostics once, as PL401: {report}"
+        );
+        // The unchecked result is a separate failure with no built-in twin, so
+        // the coincident PL401 row must not absorb it.
+        assert!(
+            diagnostics
+                .iter()
+                .any(|diag| diag["code"].as_str() == Some("native.io.unchecked_open_close")),
+            "the unchecked-open fact must survive beside PL401: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.io.pipe_open")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str() == Some("Pipe-open executes a shell command")
-            }),
-            "native critic engine should add native pipe-open finding to workspace diagnostics: {report}"
-        );
-        assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.io.unchecked_open_close")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str() == Some("open() return value should be checked")
-            }),
-            "native critic engine should add native unchecked open/close finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL605"))
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag["code"].as_str() == Some("native.io.pipe_open")),
+            "the native pipe-open fact must reach workspace diagnostics once, as PL605: {report}"
         );
         assert!(
             diagnostics.iter().filter(|diag| diag["code"].as_str() == Some("PL601")).count() == 2,
@@ -5665,12 +5888,11 @@ system($path);
             "native qx/readpipe spelling must not appear as a separate row: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.security.string_eval")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str() == Some("String eval is a security risk")
-            }),
-            "native critic engine should add native string eval finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL600"))
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag["code"].as_str() == Some("native.security.string_eval")),
+            "the native string-eval fact must reach workspace diagnostics once, as PL600: {report}"
         );
         assert!(
             diagnostics.iter().any(|diag| {
@@ -5698,21 +5920,18 @@ system($path);
             "native system/exec spelling must not appear as a separate row: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.variables.unused_lexical")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str()
-                        == Some("Lexical variable '$unused' is declared but never used")
-            }),
-            "native critic engine should add native unused lexical finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL102"))
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag["code"].as_str() == Some("native.variables.unused_lexical")),
+            "the native unused-lexical fact must reach workspace diagnostics once, as PL102: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.variables.unused_parameter")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str() == Some("Parameter '$unused_param' is never used")
-            }),
-            "native critic engine should add native unused parameter finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL108"))
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag["code"].as_str() == Some("native.variables.unused_parameter")),
+            "the native unused-parameter fact must reach workspace diagnostics once, as PL108: {report}"
         );
         assert!(
             diagnostics.iter().any(|diag| {
@@ -5724,13 +5943,11 @@ system($path);
             "native critic engine should add native duplicate parameter finding to workspace diagnostics: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.variables.parameter_shadows_global")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str()
-                        == Some("Parameter '$outer_param' shadows an outer declaration")
-            }),
-            "native critic engine should add native parameter shadowing finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL107"))
+                && !diagnostics.iter().any(|diag| {
+                    diag["code"].as_str() == Some("native.variables.parameter_shadows_global")
+                }),
+            "the native parameter-shadowing fact must reach workspace diagnostics once, as PL107: {report}"
         );
         assert!(
             diagnostics.iter().any(|diag| {
@@ -5744,13 +5961,11 @@ system($path);
             "native critic engine should add native duplicate lexical finding to workspace diagnostics: {report}"
         );
         assert!(
-            diagnostics.iter().any(|diag| {
-                diag["code"].as_str() == Some("native.variables.shadowed_lexical")
-                    && diag["source"].as_str() == Some("perl-lsp")
-                    && diag["message"].as_str()
-                        == Some("Lexical variable '$shadow' shadows an outer declaration")
-            }),
-            "native critic engine should add native shadowed lexical finding to workspace diagnostics: {report}"
+            diagnostics.iter().any(|diag| diag["code"].as_str() == Some("PL104"))
+                && !diagnostics
+                    .iter()
+                    .any(|diag| diag["code"].as_str() == Some("native.variables.shadowed_lexical")),
+            "the native shadowed-lexical fact must reach workspace diagnostics once, as PL104: {report}"
         );
         assert!(
             !diagnostics.iter().any(|diag| {
