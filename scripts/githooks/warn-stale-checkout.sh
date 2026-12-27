@@ -39,7 +39,8 @@ if command -v jq &>/dev/null; then
     FIELDS="$(printf '%s' "$RECEIPT" | jq -r '
         if type == "object" and
            (.safe_for_code_state_claims | type) == "boolean" and
-           (.behind_by | type) == "number" and
+           (.behind_by | type) == "number" and (.behind_by >= 0) and
+           (.behind_by == (.behind_by | floor)) and
            (.base_ref | type) == "string"
         then [.safe_for_code_state_claims, .behind_by, .base_ref] | @tsv
         else error("invalid freshness receipt") end
@@ -58,6 +59,7 @@ d = json.load(sys.stdin)
 if (not isinstance(d, dict) or
         type(d.get("safe_for_code_state_claims")) is not bool or
         type(d.get("behind_by")) is not int or
+        d.get("behind_by") < 0 or
         not isinstance(d.get("base_ref"), (str, type(u"")))):
     sys.exit(1)
 sys.stdout.write("%s\t%s\t%s\n" % (
