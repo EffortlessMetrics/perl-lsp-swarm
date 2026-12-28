@@ -80,6 +80,30 @@ class ReleaseSettingsCloseoutTests(unittest.TestCase):
         )
         self.assert_invalid(data, "requires a durable URL for this repository")
 
+    def test_lookalike_repository_url_is_not_live_settings_evidence(self) -> None:
+        # A bare prefix test would accept a different repository whose name
+        # merely starts with this one.
+        data = copy.deepcopy(self.valid)
+        control = data["settings"]["immutable_releases"]
+        control.update(
+            {
+                "state": "proven",
+                "enabled": True,
+                "evidence_refs": [
+                    "https://github.com/EffortlessMetrics/perl-lsp-swarm-evil/issues/1"
+                ],
+                "limitation": None,
+            }
+        )
+        self.assert_invalid(data, "requires a durable URL for this repository")
+
+    def test_this_repository_url_is_live_settings_evidence(self) -> None:
+        MODULE.validate_refs(
+            ["https://github.com/EffortlessMetrics/perl-lsp-swarm"],
+            "settings.immutable_releases.evidence_refs",
+            required=True,
+        )
+
     def test_tag_ruleset_proof_requires_active_enforcement_and_bypass_review(self) -> None:
         data = copy.deepcopy(self.valid)
         control = data["settings"]["tag_ruleset"]
@@ -212,6 +236,24 @@ class ReleaseSettingsCloseoutTests(unittest.TestCase):
                     "deployment_branch_policy": "protected_branches",
                     "secret_scope_verified": True,
                     "publication_jobs": [f"publish-{environment['channel']}"],
+                    "evidence_refs": [EVIDENCE_URL],
+                    "limitation": None,
+                }
+            )
+        # Every channel disposition is now `required`, and environments must
+        # cover exactly the required channels in canonical order, so the three
+        # conditional channels need their own rows. Without them this fixture
+        # asserts an illegal packet rather than the transition it names.
+        for channel in ("containers", "homebrew", "windows_metadata"):
+            data["settings"]["environments"].append(
+                {
+                    "channel": channel,
+                    "name": channel.replace("_", "-"),
+                    "state": "proven",
+                    "required_reviewers": ["release-admin"],
+                    "deployment_branch_policy": "protected_branches",
+                    "secret_scope_verified": True,
+                    "publication_jobs": [f"publish-{channel}"],
                     "evidence_refs": [EVIDENCE_URL],
                     "limitation": None,
                 }

@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_RECEIPT = ROOT / ".ci/security/release-settings-closeout.json"
 DEFAULT_MARKDOWN = ROOT / "docs/security/release-settings-closeout.md"
 
+REPOSITORY = "EffortlessMetrics/perl-lsp-swarm"
+REPOSITORY_EVIDENCE_PREFIX = f"https://github.com/{REPOSITORY}"
 FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 ISSUE = re.compile(r"^#\d+$")
@@ -63,6 +65,18 @@ def load(path: Path) -> dict[str, Any]:
     return value
 
 
+def is_repository_evidence(item: str) -> bool:
+    """Whether a reference is a durable URL for this repository.
+
+    A bare prefix test would accept a different repository whose name merely
+    starts with this one (``.../perl-lsp-swarm-evil``), so the URL must be this
+    repository or a path inside it.
+    """
+    return item == REPOSITORY_EVIDENCE_PREFIX or item.startswith(
+        REPOSITORY_EVIDENCE_PREFIX + "/"
+    )
+
+
 def validate_refs(refs: Any, field: str, *, required: bool) -> None:
     require(isinstance(refs, list), f"{field} must be an array")
     require(
@@ -73,7 +87,7 @@ def validate_refs(refs: Any, field: str, *, required: bool) -> None:
     if required:
         require(bool(refs), f"{field} requires live evidence")
         require(
-            any(item.startswith(REPOSITORY_EVIDENCE_PREFIX) for item in refs),
+            any(is_repository_evidence(item) for item in refs),
             f"{field} requires a durable URL for this repository, not only source, issue, or unrelated repository identifiers",
         )
 
@@ -102,7 +116,7 @@ def validate_subject(data: dict[str, Any]) -> dict[str, Any]:
     subject = data.get("subject")
     require(isinstance(subject, dict), "subject must be an object")
     require(
-        subject.get("repository") == "EffortlessMetrics/perl-lsp-swarm",
+        subject.get("repository") == REPOSITORY,
         "subject.repository must name this repository",
     )
     require(
