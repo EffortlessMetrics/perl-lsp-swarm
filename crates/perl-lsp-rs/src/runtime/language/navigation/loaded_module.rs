@@ -36,7 +36,7 @@ impl<'a> LoadedModuleSelector<'a> {
         index: &crate::workspace_index::WorkspaceIndex,
         package: &str,
         declarations: &[crate::workspace_index::Location],
-    ) -> Option<Vec<String>> {
+    ) -> Option<(Vec<String>, perl_semantic_analyzer::class_model::MethodResolutionOrder)> {
         let source = self.inc_context.doc_text();
         if !source.contains("@ISA") && !source.contains("::ISA") {
             return None;

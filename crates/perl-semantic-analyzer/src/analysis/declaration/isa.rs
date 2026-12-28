@@ -2,9 +2,9 @@
 //! assignment. For an ordinary call we can often do better (#20045).
 
 use super::{Node, NodeKind, current_package_at, find_lexical_declaration, find_node_at_offset};
-use crate::class_model::{ClassModelBuilder, merge_reopened_class_models};
+use crate::class_model::{ClassModelBuilder, MethodResolutionOrder, merge_reopened_class_models};
 
-/// Return the parents and roles in effect at a call in a file that explicitly
+/// Return the parents, roles and lookup order at a call in a file that explicitly
 /// replaces this package's @ISA. An empty result is authoritative. Return
 /// `None` for other packages or when execution order or values are uncertain.
 /// `module` supplies the AST of the module selected by the caller, on demand.
@@ -14,7 +14,7 @@ pub fn explicit_isa_at_call(
     offset: usize,
     package: &str,
     module: impl FnOnce() -> Option<Node>,
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, MethodResolutionOrder)> {
     // A qualified sub call (Pkg::foo()) is not a method dispatch.
     let call = find_node_at_offset(ast, offset)?;
     let NodeKind::MethodCall { object, method, .. } = &call.kind else { return None };
@@ -66,7 +66,9 @@ pub fn explicit_isa_at_call(
                 load.get_or_insert(imports.len());
                 continue;
             }
-            NodeKind::Use { module, .. } if matches!(module.as_str(), "base" | "parent") => {
+            NodeKind::Use { module, .. }
+                if matches!(module.as_str(), "base" | "parent" | "mro") =>
+            {
                 if current_package_at(ast, node.location.start) == package {
                     imports.push(node);
                 }
@@ -152,7 +154,9 @@ pub fn explicit_isa_at_call(
         }
     }
     let mut roles = Vec::new();
+    let mut order = MethodResolutionOrder::Dfs;
     for model in merge_reopened_class_models(&segments) {
+        order = model.mro;
         // A runtime assignment supersedes compile-time parents, even if
         // empty. It doesn't undo role composition.
         if assignment.is_none() {
@@ -177,7 +181,7 @@ pub fn explicit_isa_at_call(
         }
     }
     parents.extend(roles);
-    Some(parents)
+    Some((parents, order))
 }
 
 // A bare @ISA can be lexical or refer to an earlier `our` binding that
@@ -240,6 +244,19 @@ fn literal_parents(node: &Node, source: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_replacement_preserves_the_selected_method_order() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let source = "package Mid; use mro 'c3'; our @ISA = ('Other','Extra'); Mid->marker();";
+        let ast = crate::Parser::new(source).parse()?;
+        let offset = source.find("marker").ok_or("missing method")?;
+        assert_eq!(
+            explicit_isa_at_call(&ast, source, offset, "Mid", || None),
+            Some((vec!["Other".into(), "Extra".into()], MethodResolutionOrder::C3))
+        );
+        Ok(())
+    }
 
     #[test]
     fn an_uncertain_write_invalidates_an_earlier_literal_list()

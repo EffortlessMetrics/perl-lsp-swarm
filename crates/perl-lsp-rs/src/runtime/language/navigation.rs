@@ -1194,7 +1194,9 @@ fn inherited_method_search(
     method_name: &str,
     loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> (Option<crate::workspace_index::Location>, Option<HashSet<String>>) {
-    let mut constrained = false;
+    use perl_semantic_analyzer::class_model::MethodResolutionOrder;
+
+    let mut replacement_order = None;
     let mut visited = HashSet::from([receiver_pkg.to_string()]);
     let mut queue = VecDeque::new();
 
@@ -1202,10 +1204,10 @@ fn inherited_method_search(
         |package_name: &str, queue: &mut VecDeque<String>, visited: &HashSet<String>| {
             let related_packages = {
                 let package_locations = workspace_index.find_definitions(package_name);
-                if let Some(parents) = loaded.and_then(|selector| {
+                if let Some((parents, order)) = loaded.and_then(|selector| {
                     selector.parents_at_call(workspace_index, package_name, &package_locations)
                 }) {
-                    constrained = true;
+                    replacement_order.get_or_insert(order);
                     parents
                 } else {
                     let sources = match loaded {
@@ -1230,7 +1232,7 @@ fn inherited_method_search(
             };
 
             let pending = related_packages.into_iter().filter(|name| !visited.contains(name));
-            if constrained {
+            if replacement_order == Some(MethodResolutionOrder::Dfs) {
                 // Perl's default search visits each replacement parent's
                 // ancestors before trying the next name in the list.
                 for name in pending.rev() {
@@ -1263,7 +1265,7 @@ fn inherited_method_search(
         enqueue_related_packages(&package_name, &mut queue, &visited);
     }
 
-    (None, constrained.then_some(visited))
+    (None, replacement_order.map(|_| visited))
 }
 
 #[cfg(feature = "workspace")]
