@@ -17,6 +17,7 @@ use crate::runtime::{LspServer, source_path_from_uri};
 /// has a single indexed definition never pays for it.
 pub(super) struct LoadedModuleSelector<'a> {
     inc_context: RequestIncContext<'a>,
+    ast: Option<&'a perl_parser_core::ast::Node>,
 }
 
 impl<'a> LoadedModuleSelector<'a> {
@@ -25,8 +26,36 @@ impl<'a> LoadedModuleSelector<'a> {
         doc_uri: &'a str,
         doc_text: &'a str,
         offset: usize,
+        ast: Option<&'a perl_parser_core::ast::Node>,
     ) -> Self {
-        Self { inc_context: RequestIncContext::new(server, doc_uri, doc_text, offset) }
+        Self { inc_context: RequestIncContext::new(server, doc_uri, doc_text, offset), ast }
+    }
+
+    pub(super) fn parents_at_call(
+        &self,
+        index: &crate::workspace_index::WorkspaceIndex,
+        package: &str,
+        declarations: &[crate::workspace_index::Location],
+    ) -> Option<(Vec<String>, perl_semantic_analyzer::class_model::MethodResolutionOrder)> {
+        let source = self.inc_context.doc_text();
+        if !source.contains("@ISA") && !source.contains("::ISA") {
+            return None;
+        }
+        perl_semantic_analyzer::declaration::explicit_isa_at_call(
+            self.ast?,
+            source,
+            self.inc_context.offset(),
+            package,
+            || {
+                let uris: Vec<_> = declarations.iter().map(|loc| loc.uri.as_str()).collect();
+                let uri = uris[self.in_module_file(package, &uris)?];
+                if self.in_calling_file(&[uri]).is_some() {
+                    return None;
+                }
+                let text = super::workspace_document_text(index, uri)?;
+                super::Parser::new(&text).parse().ok()
+            },
+        )
     }
 
     /// Index into `candidate_uris` of the definition of `package` that the

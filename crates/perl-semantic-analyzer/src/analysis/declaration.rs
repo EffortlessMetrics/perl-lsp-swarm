@@ -3,6 +3,9 @@
 //! Provides go-to-declaration functionality for finding where symbols are declared.
 //! Supports LocationLink for enhanced client experience.
 
+mod isa;
+pub use isa::explicit_isa_at_call;
+
 use super::lexical_declaration::find_lexical_declaration;
 use crate::ast::{GotoTargetForm, Node, NodeKind};
 use crate::symbol::is_universal_method;

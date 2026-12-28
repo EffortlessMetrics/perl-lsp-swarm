@@ -1023,9 +1023,16 @@ fn semantic_method_definition_lsp_location(
     doc_uri: &str,
     pkg: &str,
     method_name: &str,
+    reachable: Option<&HashSet<String>>,
 ) -> Option<lsp_types::Location> {
     let anchor_id = workspace_index.with_semantic_queries_for_uri(doc_uri, |_, queries| {
         queries.method_candidates(pkg, method_name).into_iter().find_map(|candidate| {
+            // The workspace graph includes edges from before an @ISA reset.
+            if let Some(packages) = reachable
+                && !packages.contains(candidate.package.as_ref()?)
+            {
+                return None;
+            }
             queries.anchor_source_span(candidate.anchor_id).map(|_| candidate.anchor_id)
         })
     })??;
@@ -1177,16 +1184,32 @@ fn inherited_method_definition_location(
     method_name: &str,
     loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
+    inherited_method_search(workspace_index, receiver_pkg, method_name, loaded).0
+}
+
+#[cfg(feature = "workspace")]
+fn inherited_method_search(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    receiver_pkg: &str,
+    method_name: &str,
+    loaded: Option<&LoadedModuleSelector<'_>>,
+) -> (Option<crate::workspace_index::Location>, Option<HashSet<String>>) {
+    use perl_semantic_analyzer::class_model::MethodResolutionOrder;
+
+    let mut replacement_order = None;
     let mut visited = HashSet::from([receiver_pkg.to_string()]);
     let mut queue = VecDeque::new();
-    let mut related_package_cache: HashMap<String, Vec<String>> = HashMap::new();
 
     let mut enqueue_related_packages =
         |package_name: &str, queue: &mut VecDeque<String>, visited: &HashSet<String>| {
-            let related_packages = related_package_cache
-                .entry(package_name.to_string())
-                .or_insert_with(|| {
-                    let package_locations = workspace_index.find_definitions(package_name);
+            let related_packages = {
+                let package_locations = workspace_index.find_definitions(package_name);
+                if let Some((parents, order)) = loaded.and_then(|selector| {
+                    selector.parents_at_call(workspace_index, package_name, &package_locations)
+                }) {
+                    replacement_order.get_or_insert(order);
+                    parents
+                } else {
                     let sources = match loaded {
                         Some(loaded) => {
                             let uris: Vec<&str> = package_locations
@@ -1205,13 +1228,18 @@ fn inherited_method_definition_location(
                         })
                         .find(|related| !related.is_empty())
                         .unwrap_or_default()
-                })
-                .clone();
-
-            for related_package in related_packages {
-                if !visited.contains(&related_package) {
-                    queue.push_back(related_package);
                 }
+            };
+
+            let pending = related_packages.into_iter().filter(|name| !visited.contains(name));
+            if replacement_order == Some(MethodResolutionOrder::Dfs) {
+                // Perl's default search visits each replacement parent's
+                // ancestors before trying the next name in the list.
+                for name in pending.rev() {
+                    queue.push_front(name);
+                }
+            } else {
+                queue.extend(pending);
             }
         };
 
@@ -1231,13 +1259,13 @@ fn inherited_method_definition_location(
                 method_name,
                 "resolved inherited/role method definition"
             );
-            return Some(location);
+            return (Some(location), None);
         }
 
         enqueue_related_packages(&package_name, &mut queue, &visited);
     }
 
-    None
+    (None, replacement_order.map(|_| visited))
 }
 
 #[cfg(feature = "workspace")]
@@ -1399,9 +1427,15 @@ fn lookup_workspace_definition(
     }
 
     // Fallback to original lookup methods for backward compatibility
+    let mut reachable = None;
     if let Some(def_location) =
         find_workspace_definition_location(workspace_index, pkg, name, loaded)
-            .or_else(|| inherited_method_definition_location(workspace_index, pkg, name, loaded))
+            .or_else(|| {
+                let (location, packages) =
+                    inherited_method_search(workspace_index, pkg, name, loaded);
+                reachable = packages;
+                location
+            })
             .or_else(|| {
                 if is_universal_method(name) {
                     find_workspace_definition_location(workspace_index, "UNIVERSAL", name, loaded)
@@ -1417,10 +1451,24 @@ fn lookup_workspace_definition(
 
     if allow_semantic_generated_method_fallback
         && let Some(uri) = doc_uri
-        && let Some(lsp_location) =
-            semantic_method_definition_lsp_location(workspace_index, uri, pkg, name)
+        && let Some(lsp_location) = semantic_method_definition_lsp_location(
+            workspace_index,
+            uri,
+            pkg,
+            name,
+            reachable.as_ref(),
+        )
     {
         return Some(json!([lsp_location]));
+    }
+
+    // A proven miss must not fall through to a same-named sub in an
+    // unrelated caller package. Perl can still dispatch to AUTOLOAD.
+    if allow_semantic_generated_method_fallback && reachable.is_some() {
+        let handler = autoload_definition_location(workspace_index, pkg, true, loaded)
+            .as_ref()
+            .and_then(crate::workspace_index::lsp_adapter::to_lsp_location);
+        return Some(json!(handler.into_iter().collect::<Vec<_>>()));
     }
 
     None
@@ -2542,12 +2590,18 @@ impl LspServer {
                 let _analyze_span =
                     crate::runtime::timing::ScopedSpan::start("provider.navigation.analyze", uri);
                 let offset = self.pos16_to_offset(doc, line, character);
-                #[cfg(feature = "workspace")]
-                let loaded_module = LoadedModuleSelector::new(self, uri, &doc.text, offset);
                 // Use the current parse generation to identify inert quoted
                 // text. Explicit quoted targets (module paths and framework
                 // references) have already had their own routing above.
                 let parsed = doc.current_parsed();
+                #[cfg(feature = "workspace")]
+                let loaded_module = LoadedModuleSelector::new(
+                    self,
+                    uri,
+                    &doc.text,
+                    offset,
+                    parsed.as_ref().and_then(|snapshot| snapshot.ast()).map(AsRef::as_ref),
+                );
                 let cursor_in_single_quoted_literal =
                     in_single_quoted_literal(parsed.as_deref(), offset);
                 let radius = 50;
