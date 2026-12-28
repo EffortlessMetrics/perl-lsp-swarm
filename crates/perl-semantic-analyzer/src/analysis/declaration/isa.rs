@@ -18,6 +18,8 @@ pub fn explicit_isa_at_call(
     // A qualified sub call (Pkg::foo()) is not a method dispatch.
     let call = find_node_at_offset(ast, offset)?;
     let NodeKind::MethodCall { object, method, .. } = &call.kind else { return None };
+    // A variable whose name resembles a package says nothing about its class.
+    let NodeKind::Identifier { name: receiver } = &object.kind else { return None };
     if !super::method_call_cursor_names_call(source, call, object, method, offset) {
         return None;
     }
@@ -66,9 +68,7 @@ pub fn explicit_isa_at_call(
                 load.get_or_insert(imports.len());
                 continue;
             }
-            NodeKind::Use { module, .. }
-                if matches!(module.as_str(), "base" | "parent" | "mro") =>
-            {
+            NodeKind::Use { module, .. } if matches!(module.as_str(), "base" | "parent") => {
                 if current_package_at(ast, node.location.start) == package {
                     imports.push(node);
                 }
@@ -89,8 +89,13 @@ pub fn explicit_isa_at_call(
                 }
                 rhs
             }
-            NodeKind::Assignment { lhs, rhs, op } if targets_isa(lhs) => {
-                if op != "=" || !matches!(lhs.kind, NodeKind::Variable { .. }) {
+            NodeKind::Assignment { lhs, rhs, op }
+                if targets_isa(lhs)
+                    || matches!(&lhs.kind, NodeKind::ArrayLiteral { elements } if elements.iter().any(targets_isa)) =>
+            {
+                if op != "="
+                    || !matches!(&lhs.kind, NodeKind::Variable { sigil, .. } if sigil == "@")
+                {
                     // A slice or element write invalidates the previous list.
                     uncertain |= before_call;
                     continue;
@@ -98,7 +103,10 @@ pub fn explicit_isa_at_call(
                 rhs
             }
             NodeKind::FunctionCall { name, args }
-                if matches!(name.as_str(), "push" | "unshift" | "splice" | "pop" | "shift") =>
+                if matches!(
+                    name.as_str(),
+                    "push" | "unshift" | "splice" | "pop" | "shift" | "undef" | "delete"
+                ) =>
             {
                 // push(@ISA, ...) wraps the arguments in one list node.
                 let args = match args.as_slice() {
@@ -156,7 +164,9 @@ pub fn explicit_isa_at_call(
     let mut roles = Vec::new();
     let mut order = MethodResolutionOrder::Dfs;
     for model in merge_reopened_class_models(&segments) {
-        order = model.mro;
+        if receiver == package {
+            order = model.mro;
+        }
         // A runtime assignment supersedes compile-time parents, even if
         // empty. It doesn't undo role composition.
         if assignment.is_none() {
@@ -175,7 +185,12 @@ pub fn explicit_isa_at_call(
             parents.splice(..0, names);
         }
     }
+    // The receiver chooses the search order, including when the reset
+    // happened on an ancestor. Inspect pragmas in their statement lists.
     for model in ClassModelBuilder::new().build(ast) {
+        if model.name == *receiver && model.mro_explicit {
+            order = model.mro;
+        }
         if model.name == package {
             roles.extend(model.roles);
         }
@@ -193,9 +208,13 @@ fn isa_owner<'a>(ast: &'a Node, source: &str, variable: &'a Node) -> Option<&'a 
         _ => (variable, "@"),
     };
     let NodeKind::Variable { sigil, name } = &variable.kind else { return None };
-    if sigil != expected {
+    let name = if sigil == expected {
+        name.as_str()
+    } else if sigil == "$" && expected == "@" {
+        name.strip_prefix('#')?
+    } else {
         return None;
-    }
+    };
     if name != "ISA" {
         return name.strip_suffix("::ISA");
     }
@@ -269,6 +288,10 @@ mod tests {
             "our ($v, @ISA) = @values",
             "@ISA = () if $var",
             "shift @ISA",
+            "undef(@ISA)",
+            "delete $ISA[0]",
+            "$#ISA = -1",
+            "($v, @ISA) = @values",
         ] {
             let source = format!("package Mid; our @ISA = ('Extra'); {update}; Mid->marker();");
             let ast = crate::Parser::new(&source).parse()?;
