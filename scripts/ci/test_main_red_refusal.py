@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 MODULE_PATH = Path(__file__).with_name("main_red_refusal.py")
 SPEC = importlib.util.spec_from_file_location("main_red_refusal", MODULE_PATH)
 assert SPEC and SPEC.loader
@@ -379,8 +381,9 @@ class EffectiveWorkflowTreeTests(unittest.TestCase):
 class MainRedRefusalWorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = WORKFLOW.read_text(encoding="utf-8")
+        self.document = yaml.load(self.workflow, Loader=yaml.BaseLoader)
 
-    def test_probe_has_read_permission_and_push_is_not_a_refusal_subject(self) -> None:
+    def test_manual_probe_has_read_permission_and_no_refusal_subject(self) -> None:
         self.assertIn("  checks: read", self.workflow)
         self.assertNotIn("pr-smoke", self.workflow)
         probe_start = self.workflow.index("      - name: Probe main-red refusal")
@@ -390,16 +393,9 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
             "(github.event_name != 'pull_request' || github.event.pull_request.draft != true)",
             probe,
         )
-        # #16168: landed main commits now carry their own `Perl LSP Rust Small
-        # Result` baseline run, so this workflow declares a push trigger. The
-        # refusal probe stays candidate-vs-main; on push the candidate IS main,
-        # so there is no distinct subject to compare and the probe must stay
-        # non-applicable instead of comparing main against itself. Pin the
-        # trigger and the subject binding that keep those two facts together.
-        on_start = self.workflow.index("\non:\n")
-        permissions_start = self.workflow.index("\npermissions:\n")
-        triggers = self.workflow[on_start:permissions_start]
-        self.assertIn("  push:\n    branches: [main, master]", triggers)
+        # #19776 moved qualification to the native queue. Keep this rollback
+        # diagnostic manual and leave the dispatch without a candidate SHA.
+        self.assertEqual(set(self.document["on"]), {"workflow_dispatch"})
         binding = next(
             line for line in probe.splitlines() if line.strip().startswith("CANDIDATE_SHA:")
         )
@@ -407,6 +403,7 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
         self.assertIn("github.event_name == 'merge_group'", binding)
         self.assertIn("|| '' }}", binding)
         self.assertNotIn("push", binding)
+        self.assertNotIn("workflow_dispatch", binding)
         # An event with no bound subject (push, workflow_dispatch) must take
         # the neutral path, never the refusal evaluation.
         self.assertIn('if [ -n "${CANDIDATE_SHA:-}" ]; then', probe)
@@ -457,13 +454,16 @@ class MainRedRefusalWorkflowTests(unittest.TestCase):
         self.assertIn("commits/${CANDIDATE_SHA}/check-runs", probe)
         self.assertIn("actions/workflows/ci.yml/runs?head_sha=${CANDIDATE_SHA}", probe)
 
-    def test_final_refusal_is_propagated_to_required_lane(self) -> None:
-        probe_start = self.workflow.index("      - name: Probe main-red refusal")
-        evaluate_start = self.workflow.index("      - name: Evaluate routed result")
-        probe = self.workflow[probe_start:evaluate_start]
+    def test_rollback_result_propagates_contract_and_probe_failures(self) -> None:
+        job = self.document["jobs"]["rust-small-result"]
+        names = ["Prove rustfmt prevention contract", "Probe main-red refusal"]
+        steps = [step for step in job["steps"] if step.get("name") in names]
+        self.assertEqual([step["name"] for step in steps], names)
+        for scope in (job, *steps):
+            self.assertEqual(scope.get("continue-on-error", "false"), "false", scope["name"])
+        probe = steps[1]["run"]
         self.assertIn('if [ "$refusal_status" -eq 1 ]; then', probe)
         self.assertIn("exit 1", probe)
-        self.assertNotIn("continue-on-error: false", probe)
 
 
 if __name__ == "__main__":

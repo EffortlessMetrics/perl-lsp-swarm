@@ -661,6 +661,7 @@ jobs:
             scripts/ci/test_hosted_formatter_producers.py \
             scripts/ci/test_rust_small_probe_gate.py \
             scripts/ci/test_main_red_refusal.py \
+            scripts/ci/test_main_red_refusal_exit.py \
             scripts/ci/test_rust_small_supersession.py
 
       - name: Probe main-red refusal
@@ -846,6 +847,9 @@ jobs:
             refusal_status=$?
           fi
           if [ "$refusal_status" -eq 1 ]; then
+            exit 1
+          elif [ "$refusal_status" -ne 0 ]; then
+            echo "::error::main-red refusal returned exit ${refusal_status}; no valid terminal decision was produced"
             exit 1
           fi
 
