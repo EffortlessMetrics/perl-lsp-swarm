@@ -14,6 +14,13 @@ import tomllib
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterable, NamedTuple, Optional
 
+# Direct CLI and importlib consumers both use the shared child-only isolation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from git_environment import isolated_git_env
+finally:
+    sys.path.pop(0)
+
 
 SUPPORTED_POLICY_VERSION = 2
 SUPPORTED_POLICY_SOURCE = "github-enforcement-union"
@@ -127,8 +134,14 @@ def _unquote(value: str) -> str:
 
 
 def _git(root: Path, *args: str) -> str:
+    try:
+        env = isolated_git_env()
+    except RuntimeError as error:
+        # Empty Git selector discovery must also produce a NOT_PROVEN receipt.
+        raise ValueError(f"cannot isolate Git environment: {error}") from error
     completed = subprocess.run(
         ["git", "-C", str(root), *args],
+        env=env,
         check=True,
         capture_output=True,
         text=True,
