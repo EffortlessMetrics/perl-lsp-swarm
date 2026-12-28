@@ -212,3 +212,32 @@ fn literal_parents(node: &Node, source: &str) -> Option<Vec<String>> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_uncertain_write_invalidates_an_earlier_literal_list()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for update in [
+            "@ISA = ('Base', $var)",
+            "push(@ISA, $var)",
+            "$ISA[0] = $var",
+            "@ISA[0] = ($var)",
+            "our ($v, @ISA) = @values",
+            "@ISA = () if $var",
+            "shift @ISA",
+        ] {
+            let source = format!("package Mid; our @ISA = ('Extra'); {update}; Mid->marker();");
+            let ast = crate::Parser::new(&source).parse()?;
+            let offset = source.find("marker").ok_or("missing method")?;
+            assert_eq!(
+                explicit_isa_at_call(&ast, &source, offset, "Mid", || None),
+                None,
+                "{update}"
+            );
+        }
+        Ok(())
+    }
+}

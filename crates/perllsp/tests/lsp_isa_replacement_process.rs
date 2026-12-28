@@ -18,6 +18,7 @@ const MODULES: &[(&str, &str)] = &[
     ),
     ("Mid", "package Mid;\nuse parent 'Base';\nsub direct { 1 }\n1;\n"),
     ("Other", "package Other;\nuse parent 'Base';\n1;\n"),
+    ("Reload", "package Reload;\nuse Base ();\nour @ISA = ('Base');\n1;\n"),
     ("Kid", "package Kid;\nuse parent 'Mid';\n1;\n"),
 ];
 
@@ -205,5 +206,20 @@ Mid->marker();
 Mid->extra_only();
 "#,
         &[Some("Base"), Some("Extra")],
+    )
+}
+
+#[test]
+fn a_loaded_list_can_itself_replace_an_earlier_import() -> Result<()> {
+    definitions(
+        r#"{ package Reload; use parent 'Extra'; }
+use Reload;
+Reload->marker();
+eval { Reload->extra_only() };
+@Reload::ISA = ('Extra');
+Reload->marker();
+eval { Reload->base_only() };
+"#,
+        &[Some("Base"), None, Some("Extra"), None],
     )
 }
