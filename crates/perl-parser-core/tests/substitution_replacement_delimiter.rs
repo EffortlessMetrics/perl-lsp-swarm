@@ -94,7 +94,7 @@ fn accepted_replacement_delimiters_parse() -> TestResult {
 /// not invent a replacement or modifiers out of the unterminated text.
 #[test]
 fn rejected_unterminated_replacements_report_no_parts() -> TestResult {
-    let cases = ["s{foo}bar", "s{foo}xbar", "s{foo} b a r ", "s{foo}x{bar}"];
+    let cases = ["s{foo}bar", "s{foo}xbar", "s{foo} b a r ", "s{foo}x{bar}", "s{foo}x}{bar}"];
 
     for input in cases {
         let (pattern, replacement, modifiers) = parts(input);

@@ -431,6 +431,13 @@ pub fn extract_substitution_parts(text: &str) -> (String, String, String) {
         if let Some((replacement, rest)) = first_reading {
             pattern = first_pattern;
             (replacement, Cow::Borrowed(rest))
+        } else if first_closed && opens_alphanumeric_replacement(first_rest) {
+            // Perl ends the pattern at its first balanced close, so an
+            // alphanumeric replacement delimiter that never comes back is a
+            // syntax error even when a later close looks like a paired hint
+            // (`s{foo}x}{bar}` is "Substitution replacement not terminated").
+            // The hint fallback below would otherwise fabricate parts for it.
+            return (String::new(), String::new(), String::new());
         } else {
             let trimmed = skip_paired_replacement_gap(rest1);
             match trimmed.chars().next() {
@@ -477,6 +484,13 @@ fn scan_alphanumeric_replacement(section: &str) -> Option<(String, &str)> {
     }
     let (body, rest, closed) = extract_delimited_content_strict(trimmed, delimiter, delimiter);
     closed.then_some((body, rest))
+}
+
+/// Whether `section` opens an alphanumeric replacement delimiter, terminated
+/// or not. Perl reads that character as the replacement delimiter as soon as
+/// the pattern closes, so an unterminated one still rejects the whole token.
+fn opens_alphanumeric_replacement(section: &str) -> bool {
+    skip_paired_replacement_gap(section).chars().next().is_some_and(char::is_alphanumeric)
 }
 
 /// Extract search, replace, and modifiers from a transliteration token
