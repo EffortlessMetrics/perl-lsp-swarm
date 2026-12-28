@@ -181,3 +181,29 @@ eval { Mid->base_only() };
         &[Some("Extra"), None],
     )
 }
+
+#[test]
+fn parenthesized_updates_and_reads_respect_the_end_of_a_local_scope() -> Result<()> {
+    definitions(
+        r#"@Mid::ISA = ('Base');
+{ package Mid; our (@ISA) = (); push(@ISA, 'Extra'); my $n = scalar(@ISA); }
+Mid->marker();
+eval { Mid->base_only() };
+{ local @Mid::ISA; @Mid::ISA = ('Base'); }
+Mid->marker();
+eval { Mid->base_only() };
+"#,
+        &[Some("Extra"), None, Some("Extra"), None],
+    )
+}
+
+#[test]
+fn a_replacement_searches_the_first_parents_ancestors_before_its_siblings() -> Result<()> {
+    definitions(
+        r#"@Mid::ISA = ('Other', 'Extra');
+Mid->marker();
+Mid->extra_only();
+"#,
+        &[Some("Base"), Some("Extra")],
+    )
+}
