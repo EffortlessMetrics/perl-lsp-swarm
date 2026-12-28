@@ -165,3 +165,19 @@ Mid->extra_only();
         &[None, Some("Extra"), None, Some("Base"), Some("Extra")],
     )
 }
+
+#[test]
+fn a_lexical_isa_and_an_unrelated_sub_cannot_restore_a_parent() -> Result<()> {
+    definitions(
+        r#"use utf8;
+my $parent = 'Base';
+{ package Mid; our @ISA = ($parent); }
+{ package Mid; our @ISA = ('Extra'); }
+{ package Mid; my (@ISA); @ISA = ('Base'); }
+{ package Unrelated; sub base_only { 1 } }
+my $x = '🦀'; Mid->marker();
+eval { Mid->base_only() };
+"#,
+        &[Some("Extra"), None],
+    )
+}
