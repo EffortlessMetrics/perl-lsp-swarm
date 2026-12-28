@@ -1,17 +1,11 @@
 name: CI (Nightly)
 
-# Consolidated workflow for comprehensive nightly tests and label-gated jobs
+# Scheduled and explicitly selected deep verification
 # Combines: ci-expensive.yml, quality-checks.yml, fuzz.yml
-# Cost: ~$0.15 per run (label-gated), ~$0.30 per nightly run
-#
-# Coverage is advisory: run it on the nightly/manual lane only. Normal PR and
-# merge-queue validation use the required Rust Small and RIPR+ gates instead.
+# Product qualification is selected on the actual native group. Ordinary PRs
+# and label changes cannot allocate any of these deep campaigns.
 
 on:
-  pull_request:
-    branches: [ main, master ]
-    # Keep label-gated jobs alive after the label is applied.
-    types: [opened, synchronize, reopened, ready_for_review, labeled]
   schedule:
     # Run nightly at 3am UTC
     - cron: '0 3 * * *'
@@ -83,7 +77,6 @@ on:
         type: boolean
         default: false
 
-# Cancel in-flight runs on new pushes (saves minutes)
 concurrency:
   group: ci-nightly-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}

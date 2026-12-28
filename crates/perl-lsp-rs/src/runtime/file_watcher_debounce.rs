@@ -450,6 +450,7 @@ impl FileWatcherDebouncer {
         let dispatch_shared = Arc::clone(&shared);
         let dispatch_handle = thread::Builder::new()
             .name("file-watcher-dispatch".into())
+            .stack_size(super::ANALYSIS_STACK_BYTES)
             .spawn(move || dispatch_loop(dispatch_shared, publish_fn));
 
         Self::assemble(shared, intake_handle, dispatch_handle)
@@ -1140,11 +1141,10 @@ mod tests {
         }
 
         fn wait_for(&self, predicate: impl Fn() -> bool, label: &str) {
-            if let Err(diagnostic) =
-                self.try_wait_for_with_deadline(predicate, label, Duration::from_secs(10))
-            {
-                panic!("{diagnostic}");
-            }
+            assert_eq!(
+                self.try_wait_for_with_deadline(predicate, label, Duration::from_secs(10)),
+                Ok(())
+            );
         }
 
         fn workers_joined(&self) -> bool {

@@ -74,7 +74,7 @@ use perl_semantic_facts::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -281,6 +281,10 @@ pub struct IndexCoordinator {
     /// Current index state (RwLock for state transitions)
     state: Arc<RwLock<IndexState>>,
 
+    /// State the current parse storm interrupted, put back when it settles.
+    /// Only locked while `state` is held for writing.
+    before_parse_storm: Mutex<Option<IndexState>>,
+
     /// The actual workspace index
     index: Arc<WorkspaceIndex>,
 
@@ -338,6 +342,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps: IndexPerformanceCaps::default(),
@@ -372,6 +377,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps: IndexPerformanceCaps::default(),
@@ -394,6 +400,7 @@ impl IndexCoordinator {
                 total_count: 0,
                 started_at: Instant::now(),
             })),
+            before_parse_storm: Mutex::new(None),
             index: Arc::new(WorkspaceIndex::with_resource_limits(limits.clone())),
             limits,
             caps,
@@ -532,25 +539,53 @@ impl IndexCoordinator {
     pub fn notify_parse_complete(&self, _uri: &str) {
         let pending = self.metrics.decrement_pending_parses();
 
-        // Check for recovery from parse storm
-        if pending == 0
-            && let IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. } =
-                self.state()
-        {
-            // Attempt recovery - transition back to Building for re-scan
-            let mut state = self.state.write();
-            let from_kind = state.kind();
-            self.instrumentation.record_state_transition(from_kind, IndexStateKind::Building);
-            *state = IndexState::Building {
-                phase: IndexPhase::Idle,
-                indexed_count: 0,
-                total_count: 0,
-                started_at: Instant::now(),
-            };
+        if pending == 0 {
+            self.settle_parse_storm();
         }
 
         // Enforce resource limits after parse completion
         self.enforce_limits();
+    }
+
+    /// End a parse storm once no reported change is waiting any more.
+    ///
+    /// A change is reported complete only after its index update was written or
+    /// refused, so every file of the storm is indexed by then and the index is as
+    /// complete as it was before. Put that state back: an idle Building state
+    /// with no scan behind it would leave requests on partial answers (#10332).
+    fn settle_parse_storm(&self) {
+        let in_storm = |state: &IndexState| {
+            matches!(
+                state,
+                IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
+            )
+        };
+        if !in_storm(&self.state.read()) {
+            return;
+        }
+        // Counting waits for index writers, so do it before taking the state
+        // lock that every request reads.
+        let symbol_count = self.index.symbol_count();
+        let file_count = self.index.file_count();
+
+        let mut state = self.state.write();
+        if !in_storm(&state) || self.metrics.pending_count() > 0 {
+            return;
+        }
+        let restored = match self.before_parse_storm.lock().take() {
+            Some(IndexState::Ready { .. }) => {
+                IndexState::Ready { symbol_count, file_count, completed_at: Instant::now() }
+            }
+            Some(interrupted) => interrupted,
+            None => IndexState::Building {
+                phase: IndexPhase::Idle,
+                indexed_count: 0,
+                total_count: 0,
+                started_at: Instant::now(),
+            },
+        };
+        self.instrumentation.record_state_transition(state.kind(), restored.kind());
+        *state = restored;
     }
 
     /// Transition to Ready state
@@ -804,6 +839,15 @@ impl IndexCoordinator {
             IndexState::Degraded { available_symbols, .. } => *available_symbols,
             IndexState::Building { .. } => 0,
         };
+
+        if !matches!(reason, DegradationReason::ParseStorm { .. }) {
+            *self.before_parse_storm.lock() = None;
+        } else if !matches!(
+            &*state,
+            IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. }
+        ) {
+            *self.before_parse_storm.lock() = Some(state.clone());
+        }
 
         self.instrumentation.record_state_transition(from_kind, IndexStateKind::Degraded);
         *state = IndexState::Degraded { reason, available_symbols, since: Instant::now() };
@@ -1373,6 +1417,25 @@ pub enum SourceCommitOutcome {
     Failed(String),
 }
 
+struct LiveCandidate {
+    content_hash: u64,
+    file: Result<PreparedFile, String>,
+}
+
+/// Inputs from the single symbol walk. Keep them only for inheriting files
+/// so a raced parent change never forces another parse or traversal.
+struct ReferenceInputs {
+    refs: Vec<perl_symbol::surface::r#ref::SymbolRef>,
+    declarations: std::collections::BTreeMap<String, EntityId>,
+}
+
+struct PreparedFile {
+    bundle: FileExtractionBundle,
+    inherited: Option<(u64, ReferenceInputs)>,
+    package_edges: Vec<PackageEdge>,
+    module_export_sets: Vec<perl_semantic_facts::ExportSet>,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum IndexFileWithGenerationOutcome {
     Accepted,
@@ -1394,6 +1457,9 @@ enum IndexFileWithGenerationOutcome {
 #[derive(Default)]
 struct CommittedFiles {
     map: HashMap<String, FileIndex>,
+    /// Changes under the files write lock along with shard and package
+    /// publication. Reservations and same-text generation bumps do not count.
+    revision: u64,
     committed_symbol_total: usize,
     #[cfg(test)]
     enumerated_total_calls: AtomicUsize,
@@ -1405,6 +1471,7 @@ impl CommittedFiles {
     fn with_capacity(capacity: usize) -> Self {
         Self {
             map: HashMap::with_capacity(capacity),
+            revision: 0,
             committed_symbol_total: 0,
             #[cfg(test)]
             enumerated_total_calls: AtomicUsize::new(0),
@@ -1421,6 +1488,7 @@ impl CommittedFiles {
     fn insert(&mut self, key: String, file_index: FileIndex) -> Option<FileIndex> {
         let candidate_symbols = file_index.symbols.len();
         let previous = self.map.insert(key, file_index);
+        self.revision = self.revision.wrapping_add(1);
         let replaced_symbols = previous.as_ref().map_or(0, |file| file.symbols.len());
         self.committed_symbol_total = self
             .committed_symbol_total
@@ -1432,6 +1500,7 @@ impl CommittedFiles {
     fn remove(&mut self, key: &str) -> Option<FileIndex> {
         let removed = self.map.remove(key);
         if let Some(file) = &removed {
+            self.revision = self.revision.wrapping_add(1);
             self.committed_symbol_total =
                 self.committed_symbol_total.saturating_sub(file.symbols.len());
         }
@@ -1440,6 +1509,7 @@ impl CommittedFiles {
 
     fn clear(&mut self) {
         self.map.clear();
+        self.revision = self.revision.wrapping_add(1);
         self.committed_symbol_total = 0;
     }
 
@@ -1815,24 +1885,19 @@ impl WorkspaceIndex {
     /// assert_eq!(folder, Some("file:///project1".to_string()));
     /// ```
     fn determine_folder_uri(&self, file_uri: &str) -> Option<String> {
-        let folders = self.workspace_folders.read();
-        let mut best_match: Option<&String> = None;
-        for folder_uri in folders.iter() {
-            // Check if the file URI starts with the folder URI
-            // We need to ensure proper URI matching (with or without trailing slash)
-            let folder_with_slash = if folder_uri.ends_with('/') {
-                folder_uri.clone()
-            } else {
-                format!("{}/", folder_uri)
-            };
-            if file_uri.starts_with(&folder_with_slash) || file_uri == folder_uri {
-                match best_match {
-                    Some(existing) if existing.len() >= folder_uri.len() => {}
-                    _ => best_match = Some(folder_uri),
-                }
-            }
-        }
-        best_match.cloned()
+        Self::folder_for(&self.workspace_folders.read(), file_uri).map(str::to_owned)
+    }
+
+    fn folder_for<'a>(folders: &'a [String], file_uri: &str) -> Option<&'a str> {
+        folders
+            .iter()
+            .map(String::as_str)
+            .filter(|folder| {
+                file_uri.strip_prefix(folder).is_some_and(|rest| {
+                    rest.is_empty() || folder.ends_with('/') || rest.starts_with('/')
+                })
+            })
+            .max_by_key(|folder| folder.len())
     }
 
     fn find_definition_in_files(
@@ -2199,6 +2264,14 @@ impl WorkspaceIndex {
         self.files.read().values().filter(|idx| idx.pending_generation > idx.generation).count()
     }
 
+    /// Whether the committed facts for `uri` were built from exactly `text`.
+    #[must_use]
+    pub fn is_indexed_text(&self, uri: &str, text: &str) -> bool {
+        let key = DocumentStore::uri_key(&Self::normalize_uri(uri));
+        let content_hash = Self::source_hash(text);
+        self.files.read().get(&key).is_some_and(|file| file.content_hash == content_hash)
+    }
+
     /// Reset the generation counters for `uri` so that a close/reopen cycle
     /// does not leave a stale high-water mark that blocks the reopened file's
     /// index task (#5438).
@@ -2209,7 +2282,9 @@ impl WorkspaceIndex {
     /// fresh at generation 0. The monotonic guard (`generation > 0 &&
     /// high_water > generation`) then rejects the new index task because the
     /// old high-water mark is higher. Resetting both `generation` and
-    /// `pending_generation` to 0 lets the reopened file index normally.
+    /// `pending_generation` to 0 lets the reopened file index normally. The
+    /// document store keeps its own version of the same text, which has to
+    /// start over too.
     pub fn reset_generation_for_close(&self, uri: &str) {
         let key = DocumentStore::uri_key(&Self::normalize_uri(uri));
         let _lifecycle = self.lifecycle_guard(&key);
@@ -2217,6 +2292,7 @@ impl WorkspaceIndex {
         if let Some(file_index) = files.get_mut(&key) {
             file_index.generation = 0;
             file_index.pending_generation = 0;
+            self.document_store.end_session(&key);
             self.bump_write_version();
         }
     }
@@ -2292,6 +2368,29 @@ impl WorkspaceIndex {
         self.index_file_with_generation(uri, text, 0)
     }
 
+    /// Import disk content after a close removed the old buffer. A newer
+    /// live commit or watcher may have populated the URI during the read.
+    /// Check for that under the same per-URI guard as publication.
+    ///
+    /// `acquire` returns the owner's guard, or `None` when the import is no
+    /// longer wanted. It runs after the parse and without index locks, so a
+    /// slow parse holds up neither other documents nor a re-open of this one.
+    pub fn index_initial_file_if_absent<G>(
+        &self,
+        uri: Url,
+        text: String,
+        acquire: impl FnOnce() -> Option<G>,
+    ) -> Option<Result<(), String>> {
+        let content_hash = Self::source_hash(&text);
+        let candidate = LiveCandidate {
+            content_hash,
+            file: self.prepare_file(uri.as_str(), &text, 0, content_hash),
+        };
+        let _owner = acquire()?;
+        let outcome = self.index_file_with_generation_outcome(uri, text, 0, true, Some(candidate));
+        Some(outcome.map(|_| ()))
+    }
+
     /// Index one live source commit after the owner has checked currentness.
     ///
     /// A raw generation or the legacy [`Self::index_file`] surface cannot
@@ -2303,37 +2402,113 @@ impl WorkspaceIndex {
         text: String,
         commit: SourceCommit,
     ) -> SourceCommitOutcome {
+        // Immediate callers have already checked their owner. Keep their
+        // parse under the per-URI lifecycle guard and generation reservation.
         let key = DocumentStore::uri_key(uri.as_str());
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let content_hash = hasher.finish();
+        if let Some(outcome) = self.try_live_fast_path(&key, Self::source_hash(&text), commit) {
+            return outcome;
+        }
+        self.publish_live_file(uri, text, commit, None)
+    }
 
-        // Serialize the freshness check and identical-content generation
-        // advance with all other writers of this URI. Otherwise a generation
-        // one NoOp can return without recording its high-water mark, allowing
-        // a later older live commit to be accepted.
-        {
-            let _lifecycle = self.lifecycle_guard(&key);
-            let mut files = self.files.write();
-            if let Some(file) = files.get_mut(&key) {
-                let high_water = file.generation.max(file.pending_generation);
-                if high_water > commit.generation.get() {
-                    return SourceCommitOutcome::RejectedStale;
+    fn try_live_fast_path(
+        &self,
+        key: &str,
+        content_hash: u64,
+        commit: SourceCommit,
+    ) -> Option<SourceCommitOutcome> {
+        let _lifecycle = self.lifecycle_guard(key);
+        let mut files = self.files.write();
+        let generation = commit.generation.get();
+        if let Some(file) = files.get_mut(key) {
+            if file.generation.max(file.pending_generation) > generation {
+                return Some(SourceCommitOutcome::RejectedStale);
+            }
+            if file.content_hash == content_hash {
+                file.generation = generation;
+                file.pending_generation = file.pending_generation.max(generation);
+                return Some(SourceCommitOutcome::NoOp);
+            }
+        } else if files.len() >= self.limits.max_files {
+            drop(files);
+            let kind = ResourceKind::MaxFiles;
+            self.record_resource_limit_rejection(kind.clone());
+            return Some(SourceCommitOutcome::Failed(Self::resource_limit_error(
+                kind,
+                &self.limits,
+            )));
+        }
+        None
+    }
+
+    /// Prepare a deferred live update without holding the owner's transition
+    /// lock. Return None if the owner no longer recognizes the document.
+    ///
+    /// `acquire` must revalidate the document instance and generation under
+    /// the returned guard. It runs without index locks, before any mutation.
+    /// A raced fast path may acquire twice, never holding a guard over parsing.
+    pub fn index_live_file_with_guard<G>(
+        &self,
+        uri: Url,
+        text: String,
+        commit: SourceCommit,
+        mut acquire: impl FnMut() -> Option<G>,
+    ) -> Option<SourceCommitOutcome> {
+        let generation = commit.generation.get();
+        let key = DocumentStore::uri_key(uri.as_str());
+        let content_hash = Self::source_hash(&text);
+        // This read is just a hint. Never wait for the owner while holding
+        // an index lock. Recheck both facts before advancing a generation.
+        let may_skip = {
+            let files = self.files.read();
+            match files.get(&key) {
+                Some(file) => {
+                    file.content_hash == content_hash
+                        || file.generation.max(file.pending_generation) > generation
                 }
-                if file.content_hash == content_hash {
-                    file.generation = commit.generation.get();
-                    file.pending_generation = file.pending_generation.max(file.generation);
-                    return SourceCommitOutcome::NoOp;
-                }
+                None => files.len() >= self.limits.max_files,
+            }
+        };
+        if may_skip {
+            let _owner = acquire()?;
+            if let Some(outcome) = self.try_live_fast_path(&key, content_hash, commit) {
+                return Some(outcome);
             }
         }
 
-        match self.index_file_with_generation_outcome(uri, text, commit.generation.get()) {
+        let candidate = LiveCandidate {
+            content_hash,
+            file: self.prepare_file(uri.as_str(), &text, generation, content_hash),
+        };
+        let _owner = acquire()?;
+        Some(self.publish_live_file(uri, text, commit, Some(candidate)))
+    }
+
+    fn publish_live_file(
+        &self,
+        uri: Url,
+        text: String,
+        commit: SourceCommit,
+        prepared: Option<LiveCandidate>,
+    ) -> SourceCommitOutcome {
+        match self.index_file_with_generation_outcome(
+            uri,
+            text,
+            commit.generation.get(),
+            false,
+            prepared,
+        ) {
             Ok(IndexFileWithGenerationOutcome::Accepted) => SourceCommitOutcome::Accepted,
             Ok(IndexFileWithGenerationOutcome::NoOp) => SourceCommitOutcome::NoOp,
             Ok(IndexFileWithGenerationOutcome::RejectedStale) => SourceCommitOutcome::RejectedStale,
             Err(error) => SourceCommitOutcome::Failed(error),
         }
+    }
+
+    fn source_hash(text: &str) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        hasher.finish()
     }
 
     /// Index a file from its URI, text content, and document generation.
@@ -2350,7 +2525,55 @@ impl WorkspaceIndex {
         text: String,
         generation: u32,
     ) -> Result<(), String> {
-        self.index_file_with_generation_outcome(uri, text, generation).map(|_| ())
+        self.index_file_with_generation_outcome(uri, text, generation, false, None).map(|_| ())
+    }
+
+    // Only private data is constructed here. The document store, generation
+    // reservation, write version and all index projections belong to publication.
+    fn prepare_file(
+        &self,
+        uri: &str,
+        text: &str,
+        generation: u32,
+        content_hash: u64,
+    ) -> Result<PreparedFile, String> {
+        let mut document =
+            Document::new(uri.to_owned(), (generation as i32).max(1), text.to_owned());
+        let ast = Parser::new(text).parse().map_err(|error| format!("Parse error: {error}"))?;
+        // Lower once for the unified extraction, graph edges and export sets.
+        let hir = perl_parser_core::hir::lower_ast(&ast);
+        let package_edges = package_edges_from_stash_graph(&hir.stash_graph);
+        let revision = package_edges
+            .iter()
+            .any(|edge| edge.kind == PackageEdgeKind::Inherits)
+            .then(|| self.files.read().revision);
+        let inherited = revision
+            .map(|_| self.inherited_method_aliases(uri, &package_edges))
+            .unwrap_or_default();
+        let (mut bundle, inputs) = FileExtractionBundle::build_unified(
+            &ast,
+            uri,
+            content_hash,
+            &mut document,
+            self.determine_folder_uri(uri),
+            &inherited,
+            &hir,
+        );
+        bundle.legacy_index.generation = generation;
+        if bundle.canonical_shard.anchors.is_empty()
+            && bundle.canonical_shard.entities.is_empty()
+            && bundle.canonical_shard.occurrences.is_empty()
+            && bundle.canonical_shard.edges.is_empty()
+        {
+            bundle.canonical_shard =
+                Self::build_fact_shard(uri, content_hash, &bundle.legacy_index);
+        }
+        Ok(PreparedFile {
+            bundle,
+            inherited: revision.map(|rev| (rev, inputs)),
+            package_edges,
+            module_export_sets: hir.stash_graph.export_sets(),
+        })
     }
 
     fn index_file_with_generation_outcome(
@@ -2358,14 +2581,14 @@ impl WorkspaceIndex {
         uri: Url,
         text: String,
         generation: u32,
+        only_if_absent: bool,
+        prepared: Option<LiveCandidate>,
     ) -> Result<IndexFileWithGenerationOutcome, String> {
         let _write_version = WriteVersionGuard::new(self);
         let uri_str = uri.to_string();
 
-        // Compute content hash for early-exit optimization
-        let mut hasher = DefaultHasher::new();
-        text.hash(&mut hasher);
-        let content_hash = hasher.finish();
+        let content_hash =
+            prepared.as_ref().map_or_else(|| Self::source_hash(&text), |p| p.content_hash);
 
         // Check the current generation under the per-URI lifecycle guard, then
         // publish the DocumentStore candidate and the index projections in
@@ -2393,6 +2616,16 @@ impl WorkspaceIndex {
                 return Err(Self::resource_limit_error(kind, &self.limits));
             }
             if let Some(existing_index) = files.get_mut(&key) {
+                if only_if_absent {
+                    return Ok(IndexFileWithGenerationOutcome::NoOp);
+                }
+                // A newer live generation may have landed while the private
+                // candidate was being built, even with identical bytes.
+                if prepared.is_some()
+                    && existing_index.generation.max(existing_index.pending_generation) > generation
+                {
+                    return Ok(IndexFileWithGenerationOutcome::RejectedStale);
+                }
                 if existing_index.content_hash == content_hash {
                     existing_index.generation = existing_index.generation.max(generation);
                     existing_index.pending_generation =
@@ -2419,23 +2652,9 @@ impl WorkspaceIndex {
                     reindex_metrics::record_stale_rejected_pre_parse();
                     return Ok(IndexFileWithGenerationOutcome::RejectedStale);
                 }
-                // Reserve this generation NOW, before parsing -- not just at
-                // the later guard, which only runs AFTER
-                // `Parser::new(&text).parse()` below completes. Without this,
-                // two concurrent tasks for adjacent generations N and N+1 can
-                // BOTH read the high-water mark here before EITHER has
-                // finished parsing, so neither guard sees the other as newer
-                // and both proceed to write `document_store` -- if N's
-                // (older) write lands after N+1's, `document_store.text`
-                // ends up holding stale content indefinitely, observable by
-                // cross-file consumers (rename, safe-delete preview,
-                // navigation, hover for other-file symbols) that read
-                // `document_store()` directly (flagged by factory-droid and
-                // cubic on PR #3618). Bumping `pending_generation` here,
-                // still under this SAME `files.write()` acquisition, makes
-                // it visible to the very next racer's early check
-                // immediately -- it does not need to wait for this task's
-                // parse to finish.
+                // Reserve before inline parsing or publishing a deferred
+                // candidate. Deferred work has no shared effects before this
+                // point and must first pass the owner's currentness check.
                 //
                 // This claim is tracked SEPARATELY from `generation` (the
                 // genuinely-committed field read by `indexed_generation()`
@@ -2458,81 +2677,16 @@ impl WorkspaceIndex {
             }
         }
 
-        // Keep the candidate private while parsing and extracting.  In
-        // particular, constructing its LineIndex here must not publish the
-        // candidate geometry to readers of the accepted DocumentStore.
         let doc_version = (generation as i32).max(1);
-        let mut candidate_document = Document::new(uri_str.clone(), doc_version, text.clone());
-        let mut parser = Parser::new(&text);
-        let ast = match parser.parse() {
-            Ok(ast) => ast,
-            Err(e) => {
-                // `reservation`'s `Drop` (if it holds a claim) rolls the
-                // pending generation back; no shared projection was touched.
-                return Err(format!("Parse error: {}", e));
-            }
+        let PreparedFile { bundle, inherited, package_edges, module_export_sets } = match prepared {
+            Some(candidate) => candidate.file?,
+            None => self.prepare_file(&uri_str, &text, generation, content_hash)?,
         };
-
-        // Determine workspace folder URI from the file URI
-        let folder_uri = self.determine_folder_uri(&uri_str);
-
-        // Extract symbols and references via the unified single-traversal
-        // extraction bundle (perl-lsp-swarm#1711-B cutover). One AST walk
-        // (`IndexVisitor::visit_unified`, run inside
-        // `FileExtractionBundle::build_unified`) now produces BOTH the
-        // legacy `FileIndex` reference/dependency projection AND the
-        // canonical `Vec<SymbolRef>` projection, replacing the two
-        // independent full-AST reference walks (`IndexVisitor::visit` +
-        // `extract_symbol_refs`) this path ran before. Declaration
-        // extraction, eval-sub boundary facts, and generated-member facts
-        // remain separate walks. Import rows are projected from the HIR
-        // compile environment already lowered above (#16823).
-        let file_hir = perl_parser_core::hir::lower_ast(&ast);
-        let package_edges = package_edges_from_stash_graph(&file_hir.stash_graph);
-        let inherited_method_aliases = self.inherited_method_aliases(&package_edges);
-        let mut bundle = FileExtractionBundle::build_unified(
-            &ast,
-            &uri_str,
-            content_hash,
-            &mut candidate_document,
-            folder_uri,
-            &inherited_method_aliases,
-            &file_hir,
-        );
-        // `build_unified` builds its own `FileIndex` (it has no notion of
-        // this call's `generation` parameter) -- restore it here, exactly
-        // as the pre-cutover `FileIndex { ..., generation, ... }` literal
-        // did.
-        bundle.legacy_index.generation = generation;
-        let file_index = bundle.legacy_index;
-
-        let fact_shard = if bundle.canonical_shard.anchors.is_empty()
-            && bundle.canonical_shard.entities.is_empty()
-            && bundle.canonical_shard.occurrences.is_empty()
-            && bundle.canonical_shard.edges.is_empty()
-        {
-            Self::build_fact_shard(&uri_str, content_hash, &file_index)
-        } else {
-            bundle.canonical_shard
-        };
-
-        // Update the import/export index with the import specs and use-lib
-        // facts the unified extraction bundle above already produced
-        // (`CompileEnvironment::import_specs` plus use-lib extraction) --
-        // populates ImportExportIndex so that `Foo->import(@names)`
-        // dynamic-import suppression is live in production.
-        //
-        // Lock ordering note: `semantic_import_export_index` is acquired write
-        // separately from (and after) `files`/`symbols`/`global_references` to
-        // match the consistent lock-order used throughout this file.
+        let mut file_index = bundle.legacy_index;
+        let mut fact_shard = bundle.canonical_shard;
         let file_id = Self::hash_uri_to_file_id(&uri_str);
         let import_specs = bundle.import_specs;
         let use_lib_facts = bundle.use_lib_facts;
-        // Lower the HIR once and derive both the package-graph edges and this
-        // file's module export sets (#2587), so the exporter's @EXPORT/@EXPORT_OK
-        // facts reach the import/export index rather than being computed and
-        // discarded.
-        let module_export_sets = file_hir.stash_graph.export_sets();
 
         // Update the index, refresh the global symbol cache, and replace this file's
         // contribution in the global reference index.
@@ -2611,6 +2765,22 @@ impl WorkspaceIndex {
                 return Err(Self::resource_limit_error(kind, &self.limits));
             }
 
+            // A different file may have closed, moved in the inheritance
+            // graph or made a parent ambiguous during preparation. Only a
+            // racing commit to an inheriting file needs another binding pass.
+            if let Some((revision, inputs)) = inherited
+                && revision != files.revision
+            {
+                let aliases = self.inherited_method_aliases(&uri_str, &package_edges);
+                let resolved = symbol_refs_to_semantic_facts(
+                    &inputs.refs,
+                    file_id,
+                    &inputs.declarations,
+                    &aliases,
+                );
+                crate::semantic::facts::replace_reference_facts(&mut fact_shard, resolved);
+            }
+
             // Generation zero is the existing untracked scan/reopen contract:
             // this seam has no session/epoch identity with which to reject a
             // stale refresh. Preserve that contract for file-watcher and
@@ -2644,7 +2814,18 @@ impl WorkspaceIndex {
                 drop(search_idx);
                 drop(symbols);
             }
+            // A nested root may have been added or removed during extraction.
+            // Reuse the prepared symbol strings unless membership changed.
+            let folders = self.workspace_folders.read();
+            let folder = Self::folder_for(&folders, &uri_str);
+            if folder != file_index.folder_uri.as_deref() {
+                file_index.folder_uri = folder.map(str::to_owned);
+                for symbol in &mut file_index.symbols {
+                    symbol.workspace_folder_uri.clone_from(&file_index.folder_uri);
+                }
+            }
             files.insert(key.clone(), file_index);
+            drop(folders);
             // This generation is now genuinely committed -- disarm the
             // reservation's rollback so its `Drop` at function end is a
             // no-op. Nothing left to roll back: `pending_generation` on the
@@ -2682,7 +2863,7 @@ impl WorkspaceIndex {
                     }
                 }
             }
-            self.replace_fact_shard_incremental(&key, fact_shard);
+            self.replace_fact_shard_locked(&key, fact_shard);
 
             // Update the import/export index while the winning generation's file
             // commit is still serialized by `files.write()`. Publishing these
@@ -2750,10 +2931,44 @@ impl WorkspaceIndex {
     /// index.remove_file("file:///example.pl");
     /// ```
     pub fn remove_file(&self, uri: &str) {
+        self.remove_files(std::slice::from_ref(&uri));
+    }
+
+    /// Remove several files from the index at once
+    ///
+    /// Has the same result as calling [`Self::remove_file`] for each URI. The
+    /// maps shared by all files are swept once instead of once per file, which
+    /// keeps the removal of a large folder short (#19932).
+    ///
+    /// # Arguments
+    ///
+    /// * `uris` - File URI strings; files that are not indexed are ignored
+    ///
+    /// # Returns
+    ///
+    /// Nothing. The index is updated in-place.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// use perl_workspace::workspace_index::WorkspaceIndex;
+    ///
+    /// let index = WorkspaceIndex::new();
+    /// index.remove_files(&["file:///lib/A.pm", "file:///lib/B.pm"]);
+    /// ```
+    pub fn remove_files<S: AsRef<str>>(&self, uris: &[S]) {
         let _write_version = WriteVersionGuard::new(self);
-        let uri_str = Self::normalize_uri(uri);
-        let key = DocumentStore::uri_key(&uri_str);
-        let _lifecycle = self.lifecycle_guard(&key);
+        // Keyed and sorted, so that overlapping removals take the per-URI
+        // guards in one order and take each only once.
+        let uris_by_key: BTreeMap<String, String> = uris
+            .iter()
+            .map(|uri| {
+                let uri = Self::normalize_uri(uri.as_ref());
+                (DocumentStore::uri_key(&uri), uri)
+            })
+            .collect();
+        let _lifecycles: Vec<LifecycleGuard> =
+            uris_by_key.keys().map(|key| self.lifecycle_guard(key)).collect();
 
         // Remove file/projection state before closing the document. Indexing
         // and batch publication acquire `files` before touching the
@@ -2761,70 +2976,74 @@ impl WorkspaceIndex {
         // inversion.
         {
             let mut files = self.files.write();
-            if let Some(file_index) = files.remove(&key) {
-                self.fact_shards.write().remove(&key);
-
-                // Clean up semantic cross-file indexes for this file.
-                self.semantic_reference_index.write().remove_file(&uri_str);
+            let removed: Vec<(&String, &String, FileIndex)> = uris_by_key
+                .iter()
+                .filter_map(|(key, uri)| Some((key, uri, files.remove(key)?)))
+                .collect();
+            if !removed.is_empty() {
                 {
-                    let mut ie_idx = self.semantic_import_export_index.write();
-                    ie_idx.remove_file_imports(&uri_str);
-                    ie_idx.remove_module_exports(&uri_str);
-                    ie_idx.remove_file_use_lib(&uri_str);
-                }
-                self.semantic_package_graph_index.write().remove_edges_for_file(&uri_str);
-
-                // Incrementally remove symbols and re-insert any shadowed names.
-                let mut symbols = self.symbols.write();
-                let mut search_idx = self.search_index.write();
-                Self::incremental_remove_symbols(&mut symbols, &file_index);
-                Self::incremental_remove_search(&mut search_idx, &file_index);
-
-                // Defensive sweep: purge any remaining cache entries whose value
-                // points to this file's URI.  incremental_remove_symbols already
-                // handles known symbol names; this sweep guarantees no stale
-                // candidates survive even when:
-                //   * the file had zero symbols (nothing for incremental_remove
-                //     to walk), or
-                //   * a symbol's stored uri differs from the canonical normalize_uri
-                //     output (URI normalization edge cases).
-                // Match against every URI spelling observed in this file index plus
-                // the canonical uri_str so raw/normalized variants are all caught.
-                let mut removed_uris = vec![uri_str.as_str()];
-                for observed_uri in file_index.symbols.iter().map(|s| s.uri.as_str()).chain(
-                    file_index
-                        .references
-                        .values()
-                        .flat_map(|refs| refs.iter().map(|r| r.uri.as_str())),
-                ) {
-                    if !removed_uris.contains(&observed_uri) {
-                        removed_uris.push(observed_uri);
+                    let mut fact_shards = self.fact_shards.write();
+                    for (key, _, _) in &removed {
+                        fact_shards.remove(*key);
                     }
                 }
+
+                // Clean up semantic cross-file indexes for these files.
+                let removed_sources: HashSet<&str> =
+                    removed.iter().map(|(_, uri, _)| uri.as_str()).collect();
+                self.semantic_reference_index.write().remove_files(&removed_sources);
+                {
+                    let mut ie_idx = self.semantic_import_export_index.write();
+                    for uri in &removed_sources {
+                        ie_idx.remove_file_imports(uri);
+                        ie_idx.remove_file_use_lib(uri);
+                    }
+                    ie_idx.remove_exports_from(&removed_sources);
+                }
+                {
+                    let mut package_graph = self.semantic_package_graph_index.write();
+                    for uri in &removed_sources {
+                        package_graph.remove_edges_for_file(uri);
+                    }
+                }
+
+                // Sweep the shared maps by URI. Match every spelling observed
+                // in the removed files plus the canonical one, so entries stored
+                // under names that a file no longer lists, or under a URI that
+                // differs from the `normalize_uri` output, are caught too.
+                let mut removed_uris = removed_sources;
+                for (_, _, file_index) in &removed {
+                    removed_uris.extend(file_index.symbols.iter().map(|s| s.uri.as_str()));
+                    removed_uris.extend(
+                        file_index
+                            .references
+                            .values()
+                            .flat_map(|refs| refs.iter().map(|r| r.uri.as_str())),
+                    );
+                }
+                // One file is the common case, and comparing is cheaper than
+                // hashing every entry's URI.
+                let only_uri = match removed_uris.len() {
+                    1 => removed_uris.iter().next().copied(),
+                    _ => None,
+                };
+                let is_removed = |uri: &str| match only_uri {
+                    Some(only) => uri == only,
+                    None => removed_uris.contains(uri),
+                };
+
+                let mut symbols = self.symbols.write();
+                let mut search_idx = self.search_index.write();
                 symbols.retain(|_, candidates| {
-                    candidates.retain(|candidate| {
-                        let cand_uri = candidate.location.uri.as_str();
-                        !removed_uris.contains(&cand_uri)
-                    });
+                    candidates.retain(|candidate| !is_removed(&candidate.location.uri));
                     !candidates.is_empty()
                 });
-                // Defensive sweep for search_index: remove any remaining entries
-                // pointing to the removed URI (mirrors the symbols sweep above).
                 search_idx.retain(|_, syms| {
-                    syms.retain(|sym| !removed_uris.contains(&sym.uri.as_str()));
+                    syms.retain(|sym| !is_removed(&sym.uri));
                     !syms.is_empty()
                 });
-
-                // Remove from global reference index. Two-phase cleanup: first
-                // remove names this file was known to reference (cheap path), then
-                // a defensive sweep over all remaining entries to catch any that
-                // were inserted under names not present in this file's
-                // FileIndex::references map (e.g. via aggregated/global insertion
-                // paths). Empty buckets are dropped.
-                let mut global_refs = self.global_references.write();
-                Self::remove_file_global_refs(&mut global_refs, &file_index, &uri_str);
-                global_refs.retain(|_, locs| {
-                    locs.retain(|loc| !removed_uris.contains(&loc.uri.as_str()));
+                self.global_references.write().retain(|_, locs| {
+                    locs.retain(|loc| !is_removed(&loc.uri));
                     !locs.is_empty()
                 });
             }
@@ -2832,7 +3051,9 @@ impl WorkspaceIndex {
 
         // Close only after all file/projection locks have been released. This
         // preserves the files-then-DocumentStore ordering used by indexers.
-        self.document_store.close(&uri_str);
+        for uri in uris_by_key.values() {
+            self.document_store.close(uri);
+        }
     }
 
     /// Remove a file from the index (URL variant for compatibility)
@@ -2942,11 +3163,9 @@ impl WorkspaceIndex {
         }
         drop(files);
 
-        // Remove each file through the full removal path to keep
-        // symbol/reference caches and document store in sync.
-        for uri in uris_to_remove {
-            self.remove_file(&uri);
-        }
+        // Remove them through the full removal path to keep symbol/reference
+        // caches and document store in sync.
+        self.remove_files(&uris_to_remove);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3580,7 +3799,8 @@ impl WorkspaceIndex {
     /// Clear all indexed files and symbols from the workspace.
     pub fn clear(&self) {
         let _write_version = WriteVersionGuard::new(self);
-        self.files.write().clear();
+        let mut files = self.files.write();
+        files.clear();
         self.symbols.write().clear();
         self.search_index.write().clear();
         self.global_references.write().clear();
@@ -3787,8 +4007,10 @@ impl WorkspaceIndex {
     /// grandparent declarations resolve through the same canonical path.
     fn inherited_method_aliases(
         &self,
+        uri: &str,
         package_edges: &[PackageEdge],
     ) -> std::collections::BTreeMap<String, EntityId> {
+        let retiring = DocumentStore::uri_key(uri);
         let shards = self.fact_shards.read();
 
         // Collect every candidate entity per alias key before admitting any
@@ -3815,7 +4037,10 @@ impl WorkspaceIndex {
             ancestors.dedup();
             for ancestor_package in ancestors {
                 let parent_prefix = format!("{ancestor_package}::");
-                for shard in shards.values() {
+                for (key, shard) in shards.iter() {
+                    if key == &retiring {
+                        continue;
+                    }
                     for entity in &shard.entities {
                         let Some(method_name) = entity.canonical_name.strip_prefix(&parent_prefix)
                         else {
@@ -3868,7 +4093,7 @@ impl WorkspaceIndex {
         refs: &[perl_symbol::surface::r#ref::SymbolRef],
         inherited_method_aliases: &std::collections::BTreeMap<String, EntityId>,
         source: &str,
-    ) -> FileFactShard {
+    ) -> (FileFactShard, std::collections::BTreeMap<String, EntityId>) {
         let file_id = Self::hash_uri_to_file_id(uri);
 
         let decl_facts = symbol_decls_to_semantic_facts(decls, file_id);
@@ -3926,7 +4151,7 @@ impl WorkspaceIndex {
         all_synthetic_anchors.extend(synthetic_anchors_from_generated);
         all_synthetic_anchors.extend(hir_boundary_anchors);
 
-        crate::semantic::facts::build_canonical_fact_shard(
+        let shard = crate::semantic::facts::build_canonical_fact_shard(
             uri,
             content_hash,
             &decl_facts,
@@ -3935,7 +4160,8 @@ impl WorkspaceIndex {
             &dynamic_boundaries,
             &all_synthetic_entities,
             &all_synthetic_anchors,
-        )
+        );
+        (shard, entity_ids_by_name)
     }
 
     /// Replace a [`FileFactShard`] with per-category incremental invalidation.
@@ -3953,6 +4179,17 @@ impl WorkspaceIndex {
         key: &str,
         new_shard: FileFactShard,
     ) -> ShardReplaceResult {
+        // Direct shard writers participate in the same publication boundary
+        // as file commits, even though they do not insert a file themselves.
+        let mut files = self.files.write();
+        let result = self.replace_fact_shard_locked(key, new_shard);
+        if result.entities_updated {
+            files.revision = files.revision.wrapping_add(1);
+        }
+        result
+    }
+
+    fn replace_fact_shard_locked(&self, key: &str, new_shard: FileFactShard) -> ShardReplaceResult {
         let mut shards = self.fact_shards.write();
         let old_shard = shards.get(key);
 
@@ -5606,7 +5843,7 @@ impl FileExtractionBundle {
     /// `FileExtractionBundle::build` above remains the shadow/parity-only
     /// non-unified twin, used only by the `extraction_bundle_shadow_compare`
     /// harness).
-    pub(crate) fn build_unified(
+    fn build_unified(
         ast: &Node,
         uri_str: &str,
         content_hash: u64,
@@ -5614,7 +5851,7 @@ impl FileExtractionBundle {
         folder_uri: Option<String>,
         inherited_method_aliases: &std::collections::BTreeMap<String, EntityId>,
         hir: &perl_parser_core::hir::HirFile,
-    ) -> Self {
+    ) -> (Self, ReferenceInputs) {
         let mut file_index = FileIndex {
             source_uri: uri_str.to_string(),
             content_hash,
@@ -5650,15 +5887,16 @@ impl FileExtractionBundle {
         #[cfg(test)]
         reindex_metrics::record_visit(visit_start.elapsed());
 
-        let canonical_shard = WorkspaceIndex::build_canonical_fact_shard_from_symbol_refs(
-            uri_str,
-            content_hash,
-            ast,
-            canonical_decls,
-            &symbol_refs,
-            inherited_method_aliases,
-            doc.text(),
-        );
+        let (canonical_shard, declarations) =
+            WorkspaceIndex::build_canonical_fact_shard_from_symbol_refs(
+                uri_str,
+                content_hash,
+                ast,
+                canonical_decls,
+                &symbol_refs,
+                inherited_method_aliases,
+                doc.text(),
+            );
 
         let file_id = WorkspaceIndex::hash_uri_to_file_id(uri_str);
         #[cfg(test)]
@@ -5679,7 +5917,9 @@ impl FileExtractionBundle {
         #[cfg(test)]
         reindex_metrics::record_use_lib_extract(use_lib_start.elapsed());
 
-        Self { legacy_index: file_index, canonical_shard, import_specs, use_lib_facts }
+        let bundle =
+            Self { legacy_index: file_index, canonical_shard, import_specs, use_lib_facts };
+        (bundle, ReferenceInputs { refs: symbol_refs, declarations })
     }
 }
 
@@ -9271,8 +9511,53 @@ use Data::Dumper;
             coordinator.notify_parse_complete("file.pm");
         }
 
-        // Should recover to Building state
-        assert!(matches!(coordinator.state(), IndexState::Building { .. }));
+        // Nothing is left to scan, so the index is usable again (#10332).
+        assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+    }
+
+    /// Regression (#10332): a second burst that starts before the first one has
+    /// drained keeps the index marked as unfinished until both are done.
+    #[test]
+    fn a_second_burst_keeps_the_parse_storm_open() {
+        let coordinator = IndexCoordinator::new();
+        coordinator.transition_to_ready(100, 5000);
+
+        for _ in 0..50 {
+            coordinator.notify_change("file.pm");
+        }
+        for _ in 0..49 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+        for _ in 0..12 {
+            coordinator.notify_change("file.pm");
+        }
+        for _ in 0..12 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+        assert!(matches!(coordinator.state(), IndexState::Degraded { .. }));
+        coordinator.notify_parse_complete("file.pm");
+        assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+    }
+
+    /// Regression (#17288): a storm during the first scan must not make the
+    /// index look idle, which let the next opened file declare it complete.
+    #[test]
+    fn a_parse_storm_during_a_scan_returns_to_the_scan() {
+        let coordinator = IndexCoordinator::new();
+        coordinator.transition_to_scanning();
+
+        for _ in 0..15 {
+            coordinator.notify_change("file.pm");
+        }
+        assert!(matches!(coordinator.state(), IndexState::Degraded { .. }));
+        for _ in 0..15 {
+            coordinator.notify_parse_complete("file.pm");
+        }
+
+        assert!(matches!(
+            coordinator.state(),
+            IndexState::Building { phase: IndexPhase::Scanning, .. }
+        ));
     }
 
     #[test]
@@ -12623,6 +12908,83 @@ sub other_sub {
     }
 
     #[test]
+    fn removing_files_equals_never_having_indexed_them() {
+        // Every file shares names with the others, so a removal that takes too
+        // much or too little shows in what is left.
+        let build = |names: &[&str]| {
+            let index = WorkspaceIndex::new();
+            for name in names {
+                let source = format!(
+                    "package {name};\nuse parent 'Base';\nuse Exporter 'import';\n\
+                     our @EXPORT_OK = qw(shared);\nsub shared {{ only_{name}() }}\n\
+                     sub only_{name} {{ A::shared(); D::shared(); $x->unknown }}\n1;\n"
+                );
+                must(index.index_initial_file(
+                    must(url::Url::parse(&format!("file:///lib/{name}.pm"))),
+                    source,
+                ));
+            }
+            index
+        };
+        let uris = ["file:///lib/A.pm", "file:///lib/B.pm", "file:///lib/B.pm", "file:///no.pm"];
+        let all = ["A", "B", "C", "D"];
+        let together = build(&all);
+        together.remove_files(&uris);
+        let one_by_one = build(&all);
+        for uri in uris {
+            one_by_one.remove_file(uri);
+        }
+        let never_there = WorkspaceIndex::new();
+        never_there.remove_files(&uris);
+        assert_eq!(never_there.file_count(), 0);
+
+        let sorted = |mut lines: Vec<String>| {
+            lines.sort();
+            lines
+        };
+        let summary = |index: &WorkspaceIndex| {
+            let mut summary = vec![format!(
+                "{} files, {} symbols, documents {:?}",
+                index.file_count(),
+                index.symbol_count(),
+                sorted(index.document_store().all_documents().into_iter().map(|d| d.uri).collect()),
+            )];
+            for name in ["shared", "A::shared", "B::shared", "C::shared", "only_B", "only_D"] {
+                let found = index.search_symbols(name);
+                let references = index.find_references(name);
+                summary.push(format!(
+                    "{name}: {:?} {:?} {:?}",
+                    index.find_definition(name).map(|location| location.uri),
+                    sorted(found.iter().map(|symbol| format!("{symbol:?}")).collect()),
+                    sorted(references.iter().map(|location| format!("{location:?}")).collect()),
+                ));
+            }
+            summary.push(format!("{:?}", {
+                let references = index.semantic_reference_index.read();
+                sorted(
+                    references
+                        .get_by_name("shared")
+                        .iter()
+                        .map(|edge| format!("{edge:?}"))
+                        .collect(),
+                )
+            }));
+            let exports = index.semantic_import_export_index.read();
+            for module in ["A", "B", "C", "D"] {
+                summary.push(format!("{module}: {:?}", exports.get_exports_for_module(module)));
+            }
+            summary.push(format!("{}", index.semantic_package_graph_index.read().edge_count()));
+            summary
+        };
+        let left = summary(&together);
+        assert_eq!(left, summary(&one_by_one));
+        assert_eq!(left, summary(&build(&["C", "D"])));
+        assert!(left[0].starts_with("2 files"), "{}", left[0]);
+        assert!(!left.concat().contains("lib/B.pm"), "{left:?}");
+        assert!(left.concat().contains("lib/D.pm"), "{left:?}");
+    }
+
+    #[test]
     fn test_remove_folder() {
         let index = WorkspaceIndex::new();
 
@@ -15564,6 +15926,7 @@ mod extraction_bundle_shadow_compare {
             &std::collections::BTreeMap::new(),
             &hir,
         )
+        .0
     }
 
     /// Assert full structural parity between the two independently-computed
@@ -16225,6 +16588,278 @@ sub bar { return $greeting; }
     }
 
     #[test]
+    fn guarded_live_file_binds_folder_at_commit() {
+        let index = WorkspaceIndex::new();
+        let root = "file:///repo";
+        let nested = "file:///repo/sub";
+        index.set_workspace_folders(vec![root.to_owned()]);
+        let uri = must(Url::parse("file:///repo/sub/Child.pm"));
+        let text = "package Child; sub local_name { 1 } 1;".to_owned();
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(uri.clone(), text, commit, || {
+            index.set_workspace_folders(vec![root.to_owned(), nested.to_owned()]);
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        assert!(index.files_in_folder(root).is_empty());
+        assert_eq!(index.files_in_folder(nested).len(), 1);
+        let symbols = index.symbols_in_folder(nested);
+        assert!(symbols.iter().any(|symbol| symbol.name == "local_name"));
+        assert!(
+            symbols.iter().all(|symbol| symbol.workspace_folder_uri.as_deref() == Some(nested))
+        );
+        index.remove_folder(nested);
+        assert!(index.file_symbols(uri.as_str()).is_empty());
+        assert!(index.find_definition("Child::local_name").is_none());
+    }
+
+    #[test]
+    fn guarded_live_file_drops_only_missing_inherited_targets() {
+        let index = WorkspaceIndex::new();
+        let gone = must(Url::parse("file:///repo/Gone.pm"));
+        let kept = must(Url::parse("file:///repo/Kept.pm"));
+        let child = must(Url::parse("file:///repo/Child.pm"));
+        must(index.index_initial_file(gone.clone(), "package Gone; sub lost { 1 } 1;".into()));
+        must(index.index_initial_file(kept.clone(), "package Kept; sub found { 2 } 1;".into()));
+        let target = |uri: &Url, name: &str| {
+            let shard = must_some(index.file_fact_shard(uri.as_str()));
+            must_some(shard.entities.iter().find(|e| e.canonical_name == name)).id
+        };
+        let lost = target(&gone, "Gone::lost");
+        let found = target(&kept, "Kept::found");
+        let text = "package Child; use parent qw(Gone Kept); Child->lost(); Child->found(); 1;";
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(child.clone(), text.into(), commit, || {
+            index.remove_file(gone.as_str());
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        let shard = must_some(index.file_fact_shard(child.as_str()));
+        assert!(shard.occurrences.iter().any(|o| o.entity_id == Some(found)));
+        assert!(shard.edges.iter().any(|e| e.to_entity_id == found));
+        assert!(!shard.occurrences.iter().any(|o| o.entity_id == Some(lost)));
+        assert!(!shard.edges.iter().any(|e| e.to_entity_id == lost));
+        // The stored facts, including both category hashes, must agree with
+        // a clean build against just the surviving parent.
+        index.remove_file(child.as_str());
+        must(index.index_initial_file(child.clone(), text.into()));
+        assert_eq!(index.file_fact_shard(child.as_str()), Some(shard));
+    }
+
+    #[test]
+    fn guarded_live_file_refuses_a_newly_ambiguous_parent() {
+        let index = WorkspaceIndex::new();
+        let parent = must(Url::parse("file:///repo/Parent.pm"));
+        let duplicate = must(Url::parse("file:///repo/Extra.pm"));
+        let child = must(Url::parse("file:///repo/Child.pm"));
+        must(index.index_initial_file(parent.clone(), "package Parent; sub greet { 1 } 1;".into()));
+        let text =
+            "package Child; use parent 'Parent'; sub own { 1 } Child->greet(); Child->own(); 1;";
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(child.clone(), text.into(), commit, || {
+            must(index.index_initial_file(
+                duplicate.clone(),
+                "package Parent; sub greet { 2 } 1;".into(),
+            ));
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        let shard = must_some(index.file_fact_shard(child.as_str()));
+        let parent_shard = must_some(index.file_fact_shard(parent.as_str()));
+        let greet =
+            must_some(parent_shard.entities.iter().find(|e| e.canonical_name == "Parent::greet"))
+                .id;
+        let own = must_some(shard.entities.iter().find(|e| e.canonical_name == "Child::own")).id;
+        assert!(!shard.occurrences.iter().any(|o| o.entity_id == Some(greet)));
+        assert!(shard.occurrences.iter().any(|o| o.entity_id == Some(own)));
+        index.remove_file(child.as_str());
+        must(index.index_initial_file(child.clone(), text.into()));
+        assert_eq!(index.file_fact_shard(child.as_str()), Some(shard));
+    }
+
+    #[test]
+    fn guarded_live_file_rebinds_when_only_parent_facts_change() {
+        let index = WorkspaceIndex::new();
+        let parent = must(Url::parse("file:///repo/Parent.pm"));
+        let child = must(Url::parse("file:///repo/Child.pm"));
+        let old = "package Parent; sub greet { 1 } 1;";
+        let changed = "package Parent; sub different { 1 } 1;";
+        let text = "package Child; use parent 'Parent'; Child->greet(); Child->different(); 1;";
+        let fresh = WorkspaceIndex::new();
+        must(fresh.index_initial_file(parent.clone(), changed.into()));
+        must(fresh.index_initial_file(child.clone(), text.into()));
+        let expected = must_some(fresh.file_fact_shard(child.as_str()));
+        let updated = must_some(fresh.file_fact_shard(parent.as_str()));
+        let different =
+            must_some(updated.entities.iter().find(|e| e.canonical_name == "Parent::different")).id;
+        assert!(expected.occurrences.iter().any(|o| o.entity_id == Some(different)));
+
+        must(index.index_initial_file(parent.clone(), old.into()));
+        let key = DocumentStore::uri_key(parent.as_str());
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let result = index.index_live_file_with_guard(child.clone(), text.into(), commit, || {
+            let replacement = index.replace_fact_shard_incremental(&key, updated.clone());
+            assert!(replacement.entities_updated);
+            Some(())
+        });
+        assert_eq!(result, Some(SourceCommitOutcome::Accepted));
+        assert_eq!(index.file_fact_shard(child.as_str()), Some(expected));
+    }
+
+    #[test]
+    fn guarded_live_file_abandons_private_changes_when_the_owner_is_gone() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/abandoned.pl"));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let text = "package Private; sub lost { 1 } 1;".to_owned();
+        reindex_metrics::start();
+        let refused = index.index_live_file_with_guard(uri.clone(), text.clone(), commit, || {
+            assert_eq!(
+                reindex_metrics::take().visit_calls,
+                1,
+                "extraction must precede the owner guard"
+            );
+            assert!(index.document_store().get(uri.as_str()).is_none());
+            assert!(index.file_symbols(uri.as_str()).is_empty());
+            None::<()>
+        });
+        assert_eq!(refused, None);
+        assert!(index.document_store().get(uri.as_str()).is_none());
+        assert_eq!(
+            index.index_live_file(uri.clone(), text.clone(), commit),
+            SourceCommitOutcome::Accepted
+        );
+        let next = SourceCommit::new(must_some(NonZeroU32::new(3)));
+        reindex_metrics::start();
+        assert_eq!(
+            index.index_live_file_with_guard(uri.clone(), text.clone(), next, || None::<()>),
+            None
+        );
+        assert_eq!(reindex_metrics::take().visit_calls, 0, "unchanged bytes must skip extraction");
+        assert_eq!(index.index_live_file(uri, text, commit), SourceCommitOutcome::NoOp);
+    }
+
+    #[test]
+    fn guarded_live_file_releases_and_reacquires_on_a_raced_cache_hit() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/raced-hit.pl"));
+        let text = "package Raced; sub cached { 1 } 1;".to_owned();
+        must(index.index_initial_file(uri.clone(), text.clone()));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let gate = std::sync::Mutex::new(());
+        let mut checks = 0;
+        reindex_metrics::start();
+        let result = index.index_live_file_with_guard(uri.clone(), text, commit, || {
+            checks += 1;
+            let guard = must(gate.try_lock());
+            if checks == 1 {
+                assert_eq!(reindex_metrics::take().visit_calls, 0);
+                index.remove_file(uri.as_str());
+                reindex_metrics::start();
+                Some(guard)
+            } else {
+                assert_eq!(reindex_metrics::take().visit_calls, 1);
+                None
+            }
+        });
+        assert_eq!(checks, 2);
+        assert_eq!(result, None);
+        assert!(index.file_symbols(uri.as_str()).is_empty());
+        assert!(!index.document_store().is_open(uri.as_str()));
+    }
+
+    #[test]
+    fn guarded_live_file_refuses_over_capacity_without_parsing() {
+        let coordinator = IndexCoordinator::with_limits(IndexResourceLimits {
+            max_files: 0,
+            ..IndexResourceLimits::default()
+        });
+        let index = coordinator.index();
+        let uri = must(Url::parse("file:///api/over-limit.pl"));
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        reindex_metrics::start();
+        let result =
+            index.index_live_file_with_guard(uri.clone(), "sub over { 1 }".into(), commit, || {
+                Some(())
+            });
+        assert!(matches!(result, Some(SourceCommitOutcome::Failed(_))));
+        assert_eq!(reindex_metrics::take().visit_calls, 0);
+        assert!(!index.document_store().is_open(uri.as_str()));
+    }
+
+    #[test]
+    fn guarded_live_file_rechecks_the_winner_after_preparation() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/winner.pl"));
+        let older = SourceCommit::new(must_some(NonZeroU32::new(2)));
+        let newer = SourceCommit::new(must_some(NonZeroU32::new(3)));
+        let text = "package Winner; sub latest { 1 } 1;".to_owned();
+        let outcome = index.index_live_file_with_guard(uri.clone(), text.clone(), older, || {
+            // The callback may take the same URI's lifecycle lock. No reservation
+            // or index lock may span the transition to the publication owner.
+            assert_eq!(
+                index.index_live_file(uri.clone(), text.clone(), newer),
+                SourceCommitOutcome::Accepted
+            );
+            Some(())
+        });
+        assert_eq!(outcome, Some(SourceCommitOutcome::RejectedStale));
+        assert_eq!(index.index_live_file(uri, text, newer), SourceCommitOutcome::NoOp);
+    }
+
+    #[test]
+    fn a_close_import_holds_no_lock_while_its_owner_is_acquired() {
+        let index = WorkspaceIndex::new();
+        let uri = must(Url::parse("file:///api/reopened.pl"));
+        let disk = "sub disk { 1 }".to_owned();
+        let commit = SourceCommit::new(must_some(NonZeroU32::new(1)));
+        let imported = index.index_initial_file_if_absent(uri.clone(), disk.clone(), || {
+            // The re-opened buffer takes the same URI's lifecycle lock.
+            assert_eq!(
+                index.index_live_file(uri.clone(), "sub reopened { 2 }".to_owned(), commit),
+                SourceCommitOutcome::Accepted
+            );
+            Some(())
+        });
+        assert_eq!(imported, Some(Ok(())));
+        assert!(index.find_definition("reopened").is_some(), "the buffer wins");
+        assert!(index.find_definition("disk").is_none());
+
+        index.remove_file(uri.as_str());
+        assert_eq!(index.index_initial_file_if_absent(uri, disk, || None::<()>), None);
+        assert_eq!(index.file_count(), 0, "a refused import leaves nothing");
+    }
+
+    #[test]
+    fn delayed_close_import_preserves_newer_live_and_watched_content() {
+        let index = WorkspaceIndex::new();
+        let uri = must(url::Url::parse("file:///api/close-reload.pl"));
+        let disk = "package Reload; sub disk { 1 } 1;".to_string();
+        let live = "package Reload; sub live { 2 } 1;".to_string();
+        let stale = "package Reload; sub stale { 3 } 1;".to_string();
+
+        must(must_some(index.index_initial_file_if_absent(uri.clone(), disk, || Some(()))));
+        must(must_some(index.index_initial_file_if_absent(
+            uri.clone(),
+            stale.clone(),
+            || Some(()),
+        )));
+        assert!(index.find_definition("Reload::disk").is_some());
+        assert_eq!(
+            index.index_live_file(
+                uri.clone(),
+                live,
+                SourceCommit::new(must_some(NonZeroU32::new(1)))
+            ),
+            SourceCommitOutcome::Accepted
+        );
+        must(must_some(index.index_initial_file_if_absent(uri.clone(), stale, || Some(()))));
+        assert_eq!(index.indexed_generation(uri.as_str()), Some(1));
+        assert!(index.find_definition("Reload::live").is_some());
+        assert!(index.find_definition("Reload::stale").is_none());
+    }
+
+    #[test]
     fn source_commit_api_preserves_stale_and_noop_outcomes() {
         let index = WorkspaceIndex::new();
         let uri = must(url::Url::parse("file:///api/source-commit-outcomes.pl"));
@@ -16314,7 +16949,7 @@ sub bar { return $greeting; }
 
         must(index.index_file_with_generation(uri.clone(), current, 2));
         assert_eq!(
-            index.index_file_with_generation_outcome(uri, stale, 1),
+            index.index_file_with_generation_outcome(uri, stale, 1, false, None),
             Ok(IndexFileWithGenerationOutcome::RejectedStale)
         );
     }

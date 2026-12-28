@@ -2,60 +2,76 @@
 
 use parking_lot::Mutex;
 use perl_lsp::{JsonRpcRequest, LspServer};
+use perl_lsp_rs_core::transport::framing::{ContentLengthFramer, frame};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Clone)]
+type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Clone, Default)]
 struct OutputCapture {
-    buffer: Arc<Mutex<Vec<u8>>>,
+    framer: Arc<Mutex<ContentLengthFramer>>,
 }
 
 impl OutputCapture {
-    fn new() -> Self {
-        Self { buffer: Arc::new(Mutex::new(Vec::new())) }
-    }
-
-    fn clear(&self) {
-        self.buffer.lock().clear();
-    }
-
-    fn messages(&self) -> Vec<Value> {
-        let buffer = self.buffer.lock();
-        let content = String::from_utf8_lossy(&buffer);
+    // The outbound writer may batch notifications. Consume complete frames
+    // once and keep any partial frame for the next write.
+    fn drain_messages(&self) -> TestResult<Vec<Value>> {
+        let mut framer = self.framer.lock();
         let mut messages = Vec::new();
-
-        for chunk in content.split("\r\n\r\n") {
-            if chunk.trim().is_empty() {
-                continue;
-            }
-            if let Some(json_str) = chunk.lines().nth(1) {
-                if let Ok(msg) = serde_json::from_str::<Value>(json_str) {
-                    messages.push(msg);
-                }
-            } else if !chunk.starts_with("Content-Length")
-                && let Ok(msg) = serde_json::from_str::<Value>(chunk)
-            {
-                messages.push(msg);
-            }
+        while let Some(body) = framer.try_next()? {
+            messages.push(serde_json::from_slice(&body)?);
         }
-
-        messages
+        Ok(messages)
     }
 }
 
 impl Write for OutputCapture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.buffer.lock().write(buf)
+        self.framer.lock().push(buf);
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.buffer.lock().flush()
+        Ok(())
     }
 }
 
-fn wait_for_method(output: &OutputCapture, method: &str) -> Option<Value> {
+#[test]
+fn capture_keeps_a_warning_before_another_frame() -> TestResult<()> {
+    let mut output = OutputCapture::default();
+    let warning = json!({
+        "jsonrpc": "2.0", "method": "window/showMessage",
+        "params": { "type": 2, "message": "Dépendances" }
+    });
+    let ready = json!({ "jsonrpc": "2.0", "method": "perl-lsp/index-ready" });
+    let mut batch = frame(&serde_json::to_vec(&warning)?);
+    batch.extend(frame(&serde_json::to_vec(&ready)?));
+    output.write_all(&batch)?;
+    assert_eq!(output.drain_messages()?, vec![warning, ready]);
+    Ok(())
+}
+
+#[test]
+fn capture_retains_a_partial_frame_and_reports_invalid_json() -> TestResult<()> {
+    let mut output = OutputCapture::default();
+    let message = json!({ "jsonrpc": "2.0", "method": "perl-lsp/index-ready" });
+    let wire = frame(&serde_json::to_vec(&message)?);
+    let (start, end) = wire.split_at(wire.len() - 1);
+    output.write_all(start)?;
+    assert!(output.drain_messages()?.is_empty());
+    output.write_all(end)?;
+    assert_eq!(output.drain_messages()?, vec![message]);
+    assert!(output.drain_messages()?.is_empty());
+
+    output.write_all(&frame(b"{"))?;
+    assert!(output.drain_messages().is_err());
+    Ok(())
+}
+
+fn wait_for_method(output: &OutputCapture, method: &str) -> TestResult<Option<Value>> {
     wait_for_method_with_timeout(output, method, Duration::from_millis(250))
 }
 
@@ -69,16 +85,18 @@ fn wait_for_method_with_timeout(
     output: &OutputCapture,
     method: &str,
     timeout: Duration,
-) -> Option<Value> {
+) -> TestResult<Option<Value>> {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(message) =
-            output.messages().into_iter().find(|message| message["method"].as_str() == Some(method))
+        if let Some(message) = output
+            .drain_messages()?
+            .into_iter()
+            .find(|message| message["method"].as_str() == Some(method))
         {
-            return Some(message);
+            return Ok(Some(message));
         }
         if Instant::now() >= deadline {
-            return None;
+            return Ok(None);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -107,7 +125,7 @@ fn create_test_server() -> LspServer {
 }
 
 fn create_test_server_with_output() -> (LspServer, OutputCapture) {
-    let output = OutputCapture::new();
+    let output = OutputCapture::default();
     let server = LspServer::with_output(Arc::new(Mutex::new(
         Box::new(output.clone()) as Box<dyn Write + Send>
     )));
@@ -839,7 +857,7 @@ fn test_will_delete_files_skips_warnings_for_co_deleted_dependents()
     });
     let _ = make_request(&server, "initialize", Some(init_params));
     send_initialized(&server);
-    output.clear();
+    output.drain_messages()?;
 
     let module_open = json!({
         "textDocument": {
@@ -851,7 +869,7 @@ fn test_will_delete_files_skips_warnings_for_co_deleted_dependents()
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(module_open));
     wait_for_index_tasks_drained(&server)?;
-    output.clear();
+    output.drain_messages()?;
 
     let dependent_open = json!({
         "textDocument": {
@@ -863,7 +881,7 @@ fn test_will_delete_files_skips_warnings_for_co_deleted_dependents()
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(dependent_open));
     wait_for_index_tasks_drained(&server)?;
-    output.clear();
+    output.drain_messages()?;
 
     let params = json!({
         "files": [
@@ -876,7 +894,7 @@ fn test_will_delete_files_skips_warnings_for_co_deleted_dependents()
         .ok_or("expected workspace edit response")?;
     assert!(edit.is_object());
     assert!(
-        wait_for_method(&output, "window/showMessage").is_none(),
+        wait_for_method(&output, "window/showMessage")?.is_none(),
         "co-deleted dependents should not trigger a safe-delete warning"
     );
 
@@ -895,7 +913,7 @@ fn test_will_delete_files_aggregates_warning_for_multiple_unsafe_deletes()
     });
     let _ = make_request(&server, "initialize", Some(init_params));
     send_initialized(&server);
-    output.clear();
+    output.drain_messages()?;
 
     let first_module_open = json!({
         "textDocument": {
@@ -907,7 +925,7 @@ fn test_will_delete_files_aggregates_warning_for_multiple_unsafe_deletes()
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(first_module_open));
     wait_for_index_tasks_drained(&server)?;
-    output.clear();
+    output.drain_messages()?;
 
     let second_module_open = json!({
         "textDocument": {
@@ -919,7 +937,7 @@ fn test_will_delete_files_aggregates_warning_for_multiple_unsafe_deletes()
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(second_module_open));
     wait_for_index_tasks_drained(&server)?;
-    output.clear();
+    output.drain_messages()?;
 
     let first_dependent = json!({
         "textDocument": {
@@ -931,7 +949,7 @@ fn test_will_delete_files_aggregates_warning_for_multiple_unsafe_deletes()
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(first_dependent));
     wait_for_index_tasks_drained(&server)?;
-    output.clear();
+    output.drain_messages()?;
 
     let second_dependent = json!({
         "textDocument": {
@@ -943,7 +961,7 @@ fn test_will_delete_files_aggregates_warning_for_multiple_unsafe_deletes()
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(second_dependent));
     wait_for_index_tasks_drained(&server)?;
-    output.clear();
+    output.drain_messages()?;
 
     let params = json!({
         "files": [
@@ -957,7 +975,7 @@ fn test_will_delete_files_aggregates_warning_for_multiple_unsafe_deletes()
     assert!(edit.is_object());
 
     let message =
-        wait_for_method_with_timeout(&output, "window/showMessage", Duration::from_secs(5))
+        wait_for_method_with_timeout(&output, "window/showMessage", Duration::from_secs(5))?
             .ok_or("expected aggregated safe-delete warning notification")?;
     let message_text =
         message["params"]["message"].as_str().ok_or("expected warning message text")?;
@@ -981,7 +999,7 @@ fn test_will_delete_files_warns_for_cross_file_symbol_usage_without_module_impor
     });
     let _ = make_request(&server, "initialize", Some(init_params));
     send_initialized(&server);
-    output.clear();
+    output.drain_messages()?;
 
     let utility_module = json!({
         "textDocument": {
@@ -992,8 +1010,8 @@ fn test_will_delete_files_warns_for_cross_file_symbol_usage_without_module_impor
         }
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(utility_module));
-    let _ = wait_for_method(&output, "perl-lsp/index-ready");
-    output.clear();
+    let _ = wait_for_method(&output, "perl-lsp/index-ready")?;
+    output.drain_messages()?;
 
     let consumer_script = json!({
         "textDocument": {
@@ -1004,8 +1022,8 @@ fn test_will_delete_files_warns_for_cross_file_symbol_usage_without_module_impor
         }
     });
     let _ = make_request(&server, "textDocument/didOpen", Some(consumer_script));
-    let _ = wait_for_method(&output, "perl-lsp/index-ready");
-    output.clear();
+    let _ = wait_for_method(&output, "perl-lsp/index-ready")?;
+    output.drain_messages()?;
 
     let params = json!({
         "files": [
@@ -1018,7 +1036,7 @@ fn test_will_delete_files_warns_for_cross_file_symbol_usage_without_module_impor
     assert!(edit.is_object());
 
     let message =
-        wait_for_method_with_timeout(&output, "window/showMessage", Duration::from_secs(5))
+        wait_for_method_with_timeout(&output, "window/showMessage", Duration::from_secs(5))?
             .ok_or("expected safe-delete warning notification")?;
     let message_text =
         message["params"]["message"].as_str().ok_or("expected warning message text")?;

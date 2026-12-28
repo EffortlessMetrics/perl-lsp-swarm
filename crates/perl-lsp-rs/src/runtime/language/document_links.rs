@@ -201,8 +201,15 @@ impl LspServer {
                                 data: Some(json!({"module": module_name})),
                             })?;
 
+                        // The link carries the document it was found in, so the module
+                        // resolves from that document's own workspace folder. Links
+                        // without it still resolve against the whole workspace.
+                        let base_uri = data_obj.get("baseUri").and_then(|u| u.as_str());
+
                         // Try to resolve module to local file
-                        if let Some(target) = self.resolve_module_to_path(module_name) {
+                        if let Some(target) =
+                            self.resolve_module_to_path_with_doc(module_name, None, base_uri)
+                        {
                             link["target"] = json!(target);
                         } else {
                             // Fallback to MetaCPAN

@@ -159,11 +159,12 @@ impl LspServer {
             #[cfg(all(feature = "workspace", any(test, feature = "expose_lsp_test_api")))]
             indexing_commit_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(all(test, feature = "workspace"))]
+            live_index_prepared_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(all(test, feature = "workspace"))]
             indexing_scan_observation: Arc::new(Mutex::new(None)),
             #[cfg(feature = "workspace")]
             permission_denied_shown: Arc::new(AtomicBool::new(false)),
             root_undetected_shown: Arc::new(AtomicBool::new(false)),
-            core_module_notice_shown: Arc::new(AtomicBool::new(false)),
             module_ambiguity_notices: Arc::new(Default::default()),
             #[cfg(test)]
             module_ambiguity_probe_gate: Mutex::new(None),
@@ -380,11 +381,12 @@ impl LspServer {
             #[cfg(all(feature = "workspace", any(test, feature = "expose_lsp_test_api")))]
             indexing_commit_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(all(test, feature = "workspace"))]
+            live_index_prepared_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(all(test, feature = "workspace"))]
             indexing_scan_observation: Arc::new(Mutex::new(None)),
             #[cfg(feature = "workspace")]
             permission_denied_shown: Arc::new(AtomicBool::new(false)),
             root_undetected_shown: Arc::new(AtomicBool::new(false)),
-            core_module_notice_shown: Arc::new(AtomicBool::new(false)),
             module_ambiguity_notices: Arc::new(Default::default()),
             #[cfg(test)]
             module_ambiguity_probe_gate: Mutex::new(None),
@@ -528,11 +530,12 @@ impl LspServer {
             #[cfg(all(feature = "workspace", any(test, feature = "expose_lsp_test_api")))]
             indexing_commit_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(all(test, feature = "workspace"))]
+            live_index_prepared_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(all(test, feature = "workspace"))]
             indexing_scan_observation: Arc::new(Mutex::new(None)),
             #[cfg(feature = "workspace")]
             permission_denied_shown: Arc::new(AtomicBool::new(false)),
             root_undetected_shown: Arc::new(AtomicBool::new(false)),
-            core_module_notice_shown: Arc::new(AtomicBool::new(false)),
             module_ambiguity_notices: Arc::new(Default::default()),
             #[cfg(test)]
             module_ambiguity_probe_gate: Mutex::new(None),

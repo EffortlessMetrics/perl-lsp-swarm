@@ -254,17 +254,13 @@ class RiprLivenessPaginationTests(unittest.TestCase):
         self.assertIn("check-runs", post_block,
                       "post step must still write to repos/.../check-runs")
 
-    def test_self_test_trigger_reaches_this_contract(self) -> None:
-        trigger = self_test_lines()
-        on_block = block(trigger, "on", 0)
-        pull_request = block(on_block, "pull_request", 2)
-        paths = block(pull_request, "paths", 4)
-        self.assertIn(
-            "      - 'scripts/ci/test_ripr_liveness_pagination_16153.py'",
-            paths,
-            "self-test workflow must include the new contract test on "
-            "pull_request paths so a regression on this file surfaces on the PR",
-        )
+    def test_classifier_remains_in_the_manual_self_test(self) -> None:
+        source = self_test_lines()
+        trigger = block(source, "on", 0)
+        self.assertIn("  workflow_dispatch: {}", trigger)
+        self.assertNotIn("  pull_request:", trigger)
+        self.assertIn("run: python3 -m unittest scripts.ci.test_ripr_liveness_pagination_16153",
+                      {line.strip() for line in source})
 
     def test_a_page_retarget_is_rejected(self) -> None:
         """Negative control: retargeting page one to `page=2` fails the contract.

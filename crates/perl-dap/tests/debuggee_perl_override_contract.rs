@@ -117,6 +117,9 @@ fn debuggee_pin_is_the_single_availability_source_of_truth() -> Result<(), Box<d
     // probed exclusively and its rejection makes availability `false`.
     {
         let _guard = EnvGuard::capture(GUARDED_KEYS);
+        // Check the non-strict verdict even when the parent requires Perl.
+        // Scenario B exercises the strict rejection of the very same pin.
+        EnvGuard::remove(REQUIRE_PERL_ENV);
         EnvGuard::set_os("PATH", fake_path_perl.path().as_os_str());
         EnvGuard::set(DEBUGGEE_PERL_OVERRIDE_ENV, BOGUS_PIN);
         if perl_available() {

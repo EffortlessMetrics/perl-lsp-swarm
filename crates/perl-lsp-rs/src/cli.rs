@@ -12,11 +12,13 @@
 )]
 
 use crate::LspServer;
+#[cfg(feature = "tcp")]
+use perl_lsp_rs_core::runtime::launcher::port_in_use_message;
 use perl_lsp_rs_core::runtime::launcher::{
     LaunchAction, LaunchConfig, LaunchParseError, StartupTimer, TransportMode,
     format_health_output, format_info_output, format_startup_banner, help_text, init_logging,
-    log_server_startup, logging_filter, parse_args, port_in_use_message, shell_completion,
-    should_enable_logging, should_use_ansi_stdout, shutdown_logging,
+    log_server_startup, logging_filter, parse_args, shell_completion, should_enable_logging,
+    should_use_ansi_stdout, shutdown_logging,
 };
 use perl_lsp_rs_core::tooling::native_compat::{
     classify_perlcritic_profile, classify_perltidy_profile, render_perlcritic_compat_markdown,
@@ -27,8 +29,10 @@ use std::io::IsTerminal;
 use std::path::Path;
 use std::process;
 use std::sync::{Arc, Weak};
+#[cfg(feature = "tcp")]
 use tokio::net::TcpListener;
 use tokio::runtime::Runtime;
+#[cfg(feature = "tcp")]
 use tokio::time::{Duration, sleep};
 
 mod check_project;
@@ -86,8 +90,10 @@ where
             );
             0
         }
-        LaunchAction::Check => run_check(&command_name, &launch_plan.files),
-        LaunchAction::CheckProject { ref dir } => check_project::run_check_project(dir),
+        LaunchAction::Check => on_analysis_stack(|| run_check(&command_name, &launch_plan.files)),
+        LaunchAction::CheckProject { ref dir } => {
+            on_analysis_stack(|| check_project::run_check_project(dir))
+        }
         LaunchAction::Doctor { ref dir, json } => doctor::run_doctor(dir, json, &command_name),
         LaunchAction::DoctorExternalTools { json } => {
             doctor::run_doctor_external_tools(json, &command_name)
@@ -130,15 +136,28 @@ where
             ref fact_classes,
             ref out,
             ref diff_path,
-        } => perl_ripr_facts::run_ripr_facts_with_diff_path(
-            schema,
-            root,
-            base.as_deref(),
-            head.as_deref(),
-            fact_classes,
-            diff_path.as_deref(),
-            out,
-        ),
+        } => {
+            #[cfg(feature = "ripr-facts")]
+            {
+                on_analysis_stack(|| {
+                    perl_ripr_facts::run_ripr_facts_with_diff_path(
+                        schema,
+                        root,
+                        base.as_deref(),
+                        head.as_deref(),
+                        fact_classes,
+                        diff_path.as_deref(),
+                        out,
+                    )
+                })
+            }
+            #[cfg(not(feature = "ripr-facts"))]
+            {
+                let _ = (schema, root, base, head, fact_classes, out, diff_path);
+                eprintln!("ripr-facts is not compiled into this slim perllsp build");
+                1
+            }
+        }
         LaunchAction::Help => {
             println!("{}", render_help_text(&command_name));
             0
@@ -194,6 +213,35 @@ fn run_perlcritic_compat_report(profile: &str) -> i32 {
     let report = classify_perlcritic_profile(&raw);
     print!("{}", render_perlcritic_compat_markdown(profile, &report));
     0
+}
+
+/// The server's async runtime, with room for recursive walks of the deepest
+/// tree the parser returns on every worker and blocking thread.
+fn analysis_runtime() -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(crate::runtime::ANALYSIS_STACK_BYTES)
+        .build()
+}
+
+/// Run a command that parses Perl source on a thread with the analysis stack.
+///
+/// The main thread's stack belongs to the platform: Windows gives it 1 MiB,
+/// which deeply nested source can overflow.
+fn on_analysis_stack(command: impl FnOnce() -> i32 + Send) -> i32 {
+    std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .stack_size(crate::runtime::ANALYSIS_STACK_BYTES)
+            .spawn_scoped(scope, command);
+        match spawned {
+            // The panic hook has already reported a panicking command.
+            Ok(worker) => worker.join().unwrap_or(101),
+            Err(error) => {
+                eprintln!("Could not start the analysis thread: {error}");
+                1
+            }
+        }
+    })
 }
 
 /// Spawn a blocking reader thread that reads LSP messages from `reader` and
@@ -427,7 +475,7 @@ fn run_server(command_name: &str, launch_config: LaunchConfig) {
 
     match launch_config.transport {
         TransportMode::Stdio => {
-            let rt = match Runtime::new() {
+            let rt = match analysis_runtime() {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!(
@@ -479,11 +527,20 @@ fn run_server(command_name: &str, launch_config: LaunchConfig) {
                 shutdown_logging();
             });
         }
+        #[cfg(not(feature = "tcp"))]
+        TransportMode::Socket { port } => {
+            eprintln!(
+                "Perl LSP: socket transport (port {port}) is not compiled into \
+                 this slim build; use stdio transport instead."
+            );
+            process::exit(1);
+        }
+        #[cfg(feature = "tcp")]
         TransportMode::Socket { port } => {
             let addr = format!("127.0.0.1:{port}");
             let feature_profile = launch_config.feature_profile;
             let runtime_tuning = launch_config.runtime_tuning;
-            let rt = match Runtime::new() {
+            let rt = match analysis_runtime() {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!(

@@ -649,7 +649,7 @@ CI runs locally via `just` commands. These match the remote tiers:
 
 | Local command | Equivalent tier | When to run |
 |---------------|----------------|-------------|
-| `just pr-fast` | `pr_fast` gates | Before every push; installed as pre-push hook |
+| `just pr-fast` | `pr_fast` gates | Before every push, run explicitly; the pre-push hook starts no build (#17484) |
 | `just ci-gate` (or `nix develop -c just ci-gate`) | `merge_gate` gates | Before merge, or to verify master health |
 | `just ci-full` | `nightly` + `merge_gate` | Benchmarks, mutation, fuzzing |
 | `cargo xtask gates --tier pr-fast` | `pr_fast` only | Targeted fast check |

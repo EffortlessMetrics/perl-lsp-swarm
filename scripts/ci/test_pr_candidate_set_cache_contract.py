@@ -34,11 +34,8 @@ CACHE_BLOCK = f"""      - name: Cache candidate-set validator build
 EXPECTED_WORKFLOW = """name: PR Candidate-Set Reconciliation
 
 on:
-  pull_request:
-    branches: [main, master]
-    types: [opened, closed, reopened, synchronize, edited, ready_for_review, converted_to_draft]
   schedule:
-    - cron: '17 */6 * * *'
+    - cron: '17 7 * * 1'
   workflow_dispatch: {}
 
 concurrency:
@@ -185,7 +182,7 @@ class CandidateSetCacheContractTests(unittest.TestCase):
             "commented live flag": (live_flag, "            # " + live_flag.strip()),
             "blank in shell continuation": (live_flag, "\n" + live_flag),
             "trailing space in shell continuation": (live_flag, live_flag + " "),
-            "narrowed events": ("opened, closed, reopened", "opened, reopened"),
+            "broad automatic events": ("  schedule:", "  pull_request: {}\n  schedule:"),
             "cancel active run": ("cancel-in-progress: false", "cancel-in-progress: true"),
             "duplicate permissions": ("  contents: read", "  contents: read\n  contents: write"),
         }

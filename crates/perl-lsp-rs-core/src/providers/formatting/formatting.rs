@@ -4,6 +4,12 @@
 //! existing [`FormattedDocument`] API as a projection while exposing
 //! [`FormattingDecision`] for callers that must distinguish applied, no-change,
 //! refused, disabled, and failed/not-proven outcomes.
+//!
+//! # LSP protocol
+//!
+//! The server uses this layer to answer `textDocument/formatting` and
+//! `textDocument/rangeFormatting`. Advertising those capabilities to the client
+//! is the server's job, not this module's.
 
 #[path = "legacy.rs"]
 mod legacy;
@@ -15,6 +21,8 @@ use crate::providers::formatting::range_admission::{
 pub use crate::providers::formatting_types::{
     FormatPosition, FormatRange, FormatTextEdit, FormattedDocument, FormattingOptions,
 };
+#[cfg(feature = "native-formatting")]
+use crate::tooling::perltidy::NativeFormatter;
 use crate::tooling::perltidy::native::{
     FormatChangeSummary, FormatContext, FormatDisposition, FormatEngine, FormatEvidenceState,
     FormatExecutionStrategy, FormatIdentity, FormatLineEndingDisposition, FormatOutcome,
@@ -23,7 +31,7 @@ use crate::tooling::perltidy::native::{
 };
 use crate::tooling::perltidy::{
     BracePlacement, ElsePlacement, FinalNewline, FormatConfig, FormatterMode, KeywordSpacing,
-    NativeFormatter, TextPosition, TextRange, TrailingComma,
+    TextPosition, TextRange, TrailingComma,
 };
 use perl_subprocess_runtime::SubprocessRuntime;
 use serde::{Deserialize, Serialize};
@@ -59,6 +67,19 @@ pub enum FormattingError {
 
 impl FormattingError {
     /// Return a stable machine-readable error kind string.
+    ///
+    /// # Returns
+    ///
+    /// A `snake_case` identifier that stays the same when the message text changes.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use perl_lsp_rs_core::providers::formatting::FormattingError;
+    ///
+    /// let error = FormattingError::IoError("disk full".to_string());
+    /// assert_eq!(error.error_kind(), "io_error");
+    /// ```
     #[must_use]
     pub fn error_kind(&self) -> &'static str {
         match self {
@@ -107,6 +128,18 @@ pub struct FormattingDecision {
 
 impl FormattingDecision {
     /// Consume the decision and return the compatibility document projection.
+    ///
+    /// # Arguments
+    ///
+    /// Consumes the decision; there are no other arguments.
+    ///
+    /// # Returns
+    ///
+    /// The formatted text and edits, without the outcome that explains them.
+    ///
+    /// # Examples
+    ///
+    /// See [`FormattingProvider::format_document_decision`].
     #[must_use]
     pub fn into_document(self) -> FormattedDocument {
         self.document
@@ -122,6 +155,18 @@ pub struct FormattingProvider<R> {
 
 impl<R> FormattingProvider<R> {
     /// Create a provider whose default engine is the Rust-native formatter.
+    ///
+    /// # Arguments
+    ///
+    /// * `runtime` - Runs the external formatter when that mode is selected.
+    ///
+    /// # Returns
+    ///
+    /// A provider with default style settings.
+    ///
+    /// # Examples
+    ///
+    /// See [`Self::format_document`].
     pub fn new(runtime: R) -> Self {
         Self {
             inner: legacy::FormattingProvider::new(runtime),
@@ -131,12 +176,36 @@ impl<R> FormattingProvider<R> {
     }
 
     /// Set a custom external perltidy executable path.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Executable used by [`FormatterMode::ExternalLegacy`].
+    ///
+    /// # Returns
+    ///
+    /// This provider with the path set.
+    ///
+    /// # Examples
+    ///
+    /// `FormattingProvider::new(runtime).with_perltidy_path("/usr/bin/perltidy".into())`
     pub fn with_perltidy_path(mut self, path: String) -> Self {
         self.inner = self.inner.with_perltidy_path(path);
         self
     }
 
     /// Set native style and external perltidy compatibility configuration.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - Style settings applied by both formatters.
+    ///
+    /// # Returns
+    ///
+    /// This provider with the style set.
+    ///
+    /// # Examples
+    ///
+    /// `FormattingProvider::new(runtime).with_perltidy_config(PerlTidyConfig::default())`
     pub fn with_perltidy_config(mut self, config: PerlTidyConfig) -> Self {
         self.perltidy_config = Some(config.clone());
         self.inner = self.inner.with_perltidy_config(config);
@@ -144,6 +213,18 @@ impl<R> FormattingProvider<R> {
     }
 
     /// Select the requested formatter mode.
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - Native, external, or off.
+    ///
+    /// # Returns
+    ///
+    /// This provider with the mode set.
+    ///
+    /// # Examples
+    ///
+    /// `FormattingProvider::new(runtime).with_formatter_mode(FormatterMode::Off)`
     pub fn with_formatter_mode(mut self, mode: FormatterMode) -> Self {
         self.mode = mode;
         self
@@ -152,6 +233,41 @@ impl<R> FormattingProvider<R> {
 
 impl<R: SubprocessRuntime> FormattingProvider<R> {
     /// Format the entire document through the compatibility projection.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - Full document text.
+    /// * `options` - Editor indentation and whitespace options.
+    ///
+    /// # Returns
+    ///
+    /// The formatted text and the edits that produce it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormattingError`] when the external formatter cannot run, fails, or
+    /// returns invalid text. A native refusal is not an error; it leaves the source unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use perl_lsp_rs_core::providers::formatting::{FormattingOptions, FormattingProvider};
+    /// use perl_subprocess_runtime::OsSubprocessRuntime;
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let options = FormattingOptions {
+    ///     tab_size: 4,
+    ///     insert_spaces: true,
+    ///     trim_trailing_whitespace: None,
+    ///     insert_final_newline: None,
+    ///     trim_final_newlines: None,
+    /// };
+    /// let provider = FormattingProvider::new(OsSubprocessRuntime::new());
+    /// let document = provider.format_document("my $x = 1;\n", &options)?;
+    /// assert_eq!(document.text, "my $x = 1;\n");
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn format_document(
         &self,
         content: &str,
@@ -162,6 +278,28 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
     }
 
     /// Format the entire document and retain the explicit terminal decision.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - Full document text.
+    /// * `options` - Editor indentation and whitespace options.
+    /// * `context` - Caller-supplied source identity recorded with the outcome.
+    ///
+    /// # Returns
+    ///
+    /// The document together with why its edits were applied or withheld.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormattingError`] when the external formatter cannot run, fails, or
+    /// returns invalid text. Refusals are reported in the decision instead.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let decision = provider.format_document_decision(content, &options, &context)?;
+    /// let document = decision.into_document();
+    /// ```
     pub fn format_document_decision(
         &self,
         content: &str,
@@ -176,6 +314,25 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
     /// LSP handlers pass no collector and therefore record nothing; the counted
     /// entry is exercised by the nightly benchmark, where one counted call
     /// observes exactly one pipeline invocation (#10302 NPC-003).
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::format_document_decision`], plus:
+    ///
+    /// * `counters` - Receives the native pipeline work counts.
+    ///
+    /// # Returns
+    ///
+    /// The same decision as [`Self::format_document_decision`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormattingError`] when the external formatter cannot run, fails, or
+    /// returns invalid text. Refusals are reported in the decision instead.
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::format_document_decision`], adding `&mut counters`.
     pub fn format_document_decision_with_counters(
         &self,
         content: &str,
@@ -194,9 +351,17 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         counters: Option<&mut NativePipelineCounters>,
     ) -> Result<FormattingDecision, FormattingError> {
         match self.mode {
+            #[cfg(feature = "native-formatting")]
             FormatterMode::Native => {
                 self.native_document_decision(content, options, context, counters)
             }
+            #[cfg(not(feature = "native-formatting"))]
+            FormatterMode::Native => self.external_document_decision(
+                content,
+                options,
+                context,
+                FormatRequestTarget::Document,
+            ),
             FormatterMode::ExternalLegacy => self.external_document_decision(
                 content,
                 options,
@@ -217,6 +382,27 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
     }
 
     /// Format a range through the compatibility projection.
+    ///
+    /// # Arguments
+    ///
+    /// * `content` - Full document text.
+    /// * `range` - Zero-based lines and UTF-16 characters to format.
+    /// * `options` - Editor indentation and whitespace options.
+    ///
+    /// # Returns
+    ///
+    /// The document text and the edits for the range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormattingError`] when the external formatter cannot run, fails, or
+    /// returns invalid text. A native refusal is not an error; it leaves the source unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let document = provider.format_range(content, &range, &options)?;
+    /// ```
     pub fn format_range(
         &self,
         content: &str,
@@ -233,6 +419,27 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
     /// current source before any engine runs. Invalid lines, characters past a
     /// line end, surrogate splits, and reversed ranges refuse as one typed
     /// result; nothing is clamped and no fallback may run for them.
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::format_range`], plus:
+    ///
+    /// * `context` - Caller-supplied source identity recorded with the outcome.
+    ///
+    /// # Returns
+    ///
+    /// The document together with why its edits were applied or withheld.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormattingError`] when the external formatter cannot run, fails, or
+    /// returns invalid text. Refusals are reported in the decision instead.
+    ///
+    /// # Examples
+    ///
+    /// ```rust,ignore
+    /// let decision = provider.format_range_decision(content, &range, &options, &context)?;
+    /// ```
     pub fn format_range_decision(
         &self,
         content: &str,
@@ -248,6 +455,25 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
     /// handlers pass no collector and therefore record nothing; the counted
     /// entry is exercised by the nightly benchmark, where one counted call
     /// observes exactly one pipeline invocation (#10302 NPC-003).
+    ///
+    /// # Arguments
+    ///
+    /// Takes the same arguments as [`Self::format_range_decision`], plus:
+    ///
+    /// * `counters` - Receives the native pipeline work counts.
+    ///
+    /// # Returns
+    ///
+    /// The same decision as [`Self::format_range_decision`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FormattingError`] when the external formatter cannot run, fails, or
+    /// returns invalid text. Refusals are reported in the decision instead.
+    ///
+    /// # Examples
+    ///
+    /// Call it as shown on [`Self::format_range_decision`], adding `&mut counters`.
     pub fn format_range_decision_with_counters(
         &self,
         content: &str,
@@ -286,9 +512,25 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         };
 
         match self.mode {
+            #[cfg(feature = "native-formatting")]
             FormatterMode::Native => {
                 self.native_range_decision(content, &geometry, admitted, options, context, counters)
             }
+            #[cfg(not(feature = "native-formatting"))]
+            FormatterMode::Native if is_whole_document_range(content, range) => {
+                self.external_document_decision(content, options, context, target)
+            }
+            #[cfg(not(feature = "native-formatting"))]
+            FormatterMode::Native => Ok(refused_decision(
+                content,
+                self.mode,
+                FormatEngine::Unknown,
+                target,
+                FormatExecutionStrategy::ExternalPartialUnsupported,
+                context,
+                FormatReasonCode::UnsafeRange,
+                "external Perl::Tidy compatibility currently supports whole-document formatting only",
+            )),
             FormatterMode::ExternalLegacy if is_whole_document_range(content, range) => {
                 self.external_document_decision(content, options, context, target)
             }
@@ -315,6 +557,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         }
     }
 
+    #[cfg(feature = "native-formatting")]
     fn native_document_decision(
         &self,
         content: &str,
@@ -333,6 +576,7 @@ impl<R: SubprocessRuntime> FormattingProvider<R> {
         project_native_document(content, options, typed)
     }
 
+    #[cfg(feature = "native-formatting")]
     fn native_range_decision(
         &self,
         content: &str,

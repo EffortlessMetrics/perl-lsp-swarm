@@ -108,38 +108,22 @@ sub load {
 
     let symbols = response.as_array().ok_or("response is not an array")?;
 
-    // Check for MyApp::Util package
-    let util_pkg = symbols.iter().find(|s| {
-        let name = s["name"].as_str().unwrap_or("");
-        name == "MyApp::Util" || name == "MyApp/Util" || name.contains("Util")
-    });
-    assert!(
-        util_pkg.is_some(),
-        "Should find MyApp::Util package symbol. Symbols: {:?}",
-        symbols.iter().map(|s| s["name"].as_str().unwrap_or("?")).collect::<Vec<_>>()
-    );
-    let util_pkg = util_pkg.ok_or("MyApp::Util not found")?;
-    // Package kind is 4 or Module kind is 2
-    let kind = util_pkg["kind"].as_i64().unwrap_or(0);
-    assert!(
-        kind == 2 || kind == 4,
-        "Package should have kind 2 (Module) or 4 (Package), got {}",
-        kind
-    );
-
-    // Check for MyApp::Config package
-    let config_pkg = symbols.iter().find(|s| {
-        let name = s["name"].as_str().unwrap_or("");
-        name == "MyApp::Config" || name == "MyApp/Config" || name.contains("Config")
-    });
-    assert!(config_pkg.is_some(), "Should find MyApp::Config package symbol");
-
-    // Check for subroutines
-    let helper = symbols.iter().find(|s| s["name"].as_str() == Some("helper"));
-    assert!(helper.is_some(), "Should find 'helper' sub symbol");
-
-    let load = symbols.iter().find(|s| s["name"].as_str() == Some("load"));
-    assert!(load.is_some(), "Should find 'load' sub symbol");
+    // Each sub belongs to its own package, even with multiple packages in one file.
+    for (package, member) in [("MyApp::Util", "helper"), ("MyApp::Config", "load")] {
+        let owner = symbols
+            .iter()
+            .find(|s| s["name"] == package)
+            .ok_or_else(|| format!("missing {package} in {symbols:?}"))?;
+        assert!(
+            matches!(owner["kind"].as_i64(), Some(2 | 4)),
+            "expected module or package for {owner:?}"
+        );
+        let children = owner["children"].as_array().ok_or("missing package children")?;
+        assert!(
+            children.iter().any(|child| child["name"] == member),
+            "{package} must contain {member}: {children:?}"
+        );
+    }
 
     Ok(())
 }
@@ -435,32 +419,24 @@ sub multiply {
 
     let symbols = response.as_array().ok_or("response is not an array")?;
 
-    // Should have at least the package and two subs
-    assert!(
-        symbols.len() >= 3,
-        "Should have at least 3 symbols (package + 2 subs), got {}",
-        symbols.len()
-    );
+    let members = symbols
+        .iter()
+        .find(|s| s["name"] == "Util")
+        .and_then(|s| s["children"].as_array())
+        .ok_or("Util must own its subroutines")?;
+    for name in ["add", "multiply"] {
+        assert!(
+            members.iter().any(|child| child["name"] == name),
+            "Util must contain {name}: {members:?}"
+        );
+    }
 
-    // Verify the two subroutines are present
-    let add = symbols.iter().find(|s| s["name"].as_str() == Some("add"));
-    assert!(add.is_some(), "Should find 'add' symbol");
-
-    let multiply = symbols.iter().find(|s| s["name"].as_str() == Some("multiply"));
-    assert!(multiply.is_some(), "Should find 'multiply' symbol");
-
-    // Verify each symbol has a valid range
-    for symbol in symbols {
-        if symbol["range"].is_object() {
-            assert!(
-                symbol["range"]["start"]["line"].is_number(),
-                "Symbol range start line should be a number"
-            );
-            assert!(
-                symbol["range"]["start"]["character"].is_number(),
-                "Symbol range start character should be a number"
-            );
-        }
+    for symbol in symbols.iter().chain(members) {
+        let start = &symbol["range"]["start"];
+        assert!(
+            start["line"].is_number() && start["character"].is_number(),
+            "missing symbol range start: {symbol:?}"
+        );
     }
 
     Ok(())

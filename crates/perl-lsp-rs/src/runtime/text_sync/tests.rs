@@ -1012,6 +1012,131 @@ fn test_did_close_after_change_storm_drains_background_index_tasks()
     Ok(())
 }
 
+/// A private candidate must neither stall other documents nor cross
+/// close/reopen, even if the replacement has the same generation number.
+#[cfg(feature = "workspace")]
+#[test]
+fn prepared_edit_allows_unrelated_close_and_rechecks_reopened_instance()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_private_edit.pl";
+    let other = "file:///test_unrelated_close.pl";
+    let open = |uri: &str, source: &str| {
+        server.did_open(json!({
+            "textDocument": { "uri": uri, "languageId": "perl", "version": 1, "text": source }
+        }))
+    };
+    open(uri, "package Held; sub original { 1 } 1;")?;
+    open(other, "package Unrelated; sub other { 1 } 1;")?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    let (ready, prepared) = channel();
+    let (resume, release) = channel();
+    crate::runtime::readiness::set_indexing_commit_gate(
+        &server.live_index_prepared_gate,
+        ready,
+        release,
+    );
+    let editor = Arc::clone(&server);
+    let old = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "package Held; sub obsolete { 2 } 1;" }]
+        })))
+    });
+    prepared.recv_timeout(Duration::from_secs(5))?;
+    assert!(
+        server.indexing_transition_lock.try_lock().is_some(),
+        "preparation held the transition"
+    );
+    assert!(index.find_definition("Held::original").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+
+    let close = |uri: &str| server.handle_did_close(Some(json!({ "textDocument": { "uri": uri }})));
+    close(other)?;
+    assert!(!server.document_is_open(other));
+    close(uri)?;
+    open(uri, "package Held; sub reopened { 3 } 1;")?;
+    let replacement = "package Held; sub current { 4 } 1;";
+    server.handle_did_change(Some(json!({
+        "textDocument": { "uri": uri, "version": 2 },
+        "contentChanges": [{ "text": replacement }]
+    })))?;
+    resume.send(())?;
+    old.join().map_err(|_| "old edit thread panicked")??;
+    assert!(index.find_definition("Held::current").is_some());
+    assert!(index.find_definition("Held::obsolete").is_none());
+    assert_eq!(index.document_store().get(uri).ok_or("missing replacement")?.text(), replacement);
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+/// Stop the actual change task after its freshness check, then observe
+/// close immediately before eviction. Both must own the same transition
+/// lock at their respective mutation points.
+#[cfg(feature = "workspace")]
+#[test]
+fn test_deferred_index_commit_serializes_with_did_close() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    let server = Arc::new(LspServer::new());
+    let uri = "file:///test_transition_lock_gate.pl";
+    // Without a Tokio runtime didOpen settles inline. Run the same didChange
+    // task on a joinable thread so no earlier work can satisfy either gate.
+    server.did_open(json!({
+        "textDocument": {
+            "uri": uri, "languageId": "perl", "version": 1,
+            "text": "package Gate::Lock; sub original { 1 } 1;"
+        }
+    }))?;
+    let index = server.workspace_index().ok_or("missing workspace index")?;
+    assert!(index.find_definition("Gate::Lock::original").is_some());
+
+    let (started, at_commit) = channel();
+    let (release_commit, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let editor = Arc::clone(&server);
+    let change = thread::spawn(move || {
+        editor.handle_did_change(Some(json!({
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "package Gate::Lock; sub edited { 2 } 1;" }]
+        })))
+    });
+    at_commit.recv_timeout(Duration::from_secs(5))?;
+    let commit_locked = server.indexing_transition_lock.try_lock().is_none();
+
+    let (started, at_close) = channel();
+    let (release_close, release) = channel();
+    server.test_gate_indexing_commit(started, release);
+    let closer = Arc::clone(&server);
+    let close = thread::spawn(move || {
+        closer.handle_did_close(Some(json!({
+            "textDocument": { "uri": uri }
+        })))
+    });
+    release_commit.send(())?;
+    change.join().map_err(|_| "change thread panicked")??;
+    at_close.recv_timeout(Duration::from_secs(5))?;
+    // The change thread has exited, so only close can own this guard.
+    let close_locked = server.indexing_transition_lock.try_lock().is_none();
+    let edited = index.find_definition("Gate::Lock::edited").is_some();
+    release_close.send(())?;
+    close.join().map_err(|_| "close thread panicked")??;
+
+    assert!(commit_locked, "change committed without the transition lock");
+    assert!(close_locked, "close evicted without the transition lock");
+    assert!(edited, "change did not publish before close");
+    assert!(!server.document_is_open(uri));
+    assert!(index.file_symbols(uri).is_empty());
+    assert!(index.document_store().get(uri).is_none());
+    assert_eq!(server.pending_index_task_count.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
 #[test]
 fn test_diagnostics_churn_drains_retained_state_after_close_delete()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -1573,6 +1698,116 @@ fn e2e_did_open_publishes_active_document_ready_after_index_commit()
         !text.contains(r#""generation":0"#),
         "active-document readiness must never report the generation-zero sentinel; got: {text:?}"
     );
+    Ok(())
+}
+
+/// Second route to the ux_scenario_22 race (#3095): `initialized` starts the
+/// workspace scan, then sends the index-ready notification. If the scan thread
+/// has committed some files by then, "the index has symbols" must not mark it
+/// Ready while the scan is still claimed.
+#[cfg(feature = "workspace")]
+#[test]
+fn index_ready_notification_does_not_mark_index_ready_while_workspace_scan_is_claimed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = |claim_scan: bool| -> Result<LspServer, Box<dyn std::error::Error>> {
+        let (server, _output) = make_server_with_capture();
+        server.workspace_folders.lock().push(
+            crate::runtime::workspace_folder::WorkspaceFolderState::new(
+                "file:///scan_claimed_notification/".to_string(),
+            ),
+        );
+        if claim_scan {
+            server.test_simulate_indexing_start();
+        }
+        // Stands in for a file the scan thread has already committed.
+        server.did_open(json!({
+            "textDocument": {
+                "uri": "file:///scan_claimed_notification/Base.pm",
+                "languageId": "perl",
+                "version": 1,
+                "text": "package Base;\nsub shared { 1 }\n1;\n"
+            }
+        }))?;
+        Ok(server)
+    };
+    let is_ready = |server: &LspServer| {
+        server
+            .coordinator()
+            .is_some_and(|coordinator| matches!(coordinator.state(), IndexState::Ready { .. }))
+    };
+
+    // Control: with no scan claimed, an index that has symbols is Ready.
+    let unclaimed = setup(false)?;
+    unclaimed.send_index_ready_notification()?;
+    assert!(is_ready(&unclaimed), "an indexed workspace with no scan claimed must be Ready");
+
+    // A claimed scan owns the Ready transition.
+    let scanning = setup(true)?;
+    assert!(
+        scanning.coordinator().is_some_and(|c| c.index().symbol_count() > 0),
+        "the open file must reach the index"
+    );
+    scanning.send_index_ready_notification()?;
+    assert!(
+        !is_ready(&scanning),
+        "the index-ready notification must not mark the index Ready while a workspace scan is claimed"
+    );
+
+    scanning.test_simulate_indexing_complete();
+    assert!(is_ready(&scanning));
+    Ok(())
+}
+
+/// ux_scenario_22 race (#3095): `initialized` claims the workspace scan slot
+/// before the scan thread moves the coordinator out of `Building { Idle }`.
+/// A `didOpen` index commit landing in that gap must not mark a one-file
+/// index Ready, or references and imported-function signature help skip the
+/// readiness wait and answer from the open file alone.
+#[cfg(feature = "workspace")]
+#[test]
+fn did_open_does_not_mark_index_ready_while_workspace_scan_is_claimed()
+-> Result<(), Box<dyn std::error::Error>> {
+    let open = |server: &LspServer| {
+        server.did_open(json!({
+            "textDocument": {
+                "uri": "file:///scan_claimed/Base.pm",
+                "languageId": "perl",
+                "version": 1,
+                "text": "package Base;\nsub shared { 1 }\n1;\n"
+            }
+        }))
+    };
+    let is_ready = |server: &LspServer| {
+        server
+            .coordinator()
+            .is_some_and(|coordinator| matches!(coordinator.state(), IndexState::Ready { .. }))
+    };
+
+    // Control: with no scan claimed (single-file mode, eager indexing off),
+    // the first opened file still makes the index Ready.
+    let single_file = LspServer::new();
+    assert!(!is_ready(&single_file), "a new server starts Building");
+    open(&single_file)?;
+    assert!(is_ready(&single_file), "first open file must still promote an unscanned index");
+
+    // A claimed scan owns the Ready transition.
+    let scanning = LspServer::new();
+    scanning.test_simulate_indexing_start();
+    open(&scanning)?;
+    assert!(
+        !is_ready(&scanning),
+        "didOpen must not mark the index Ready while a workspace scan is claimed"
+    );
+    assert!(
+        scanning
+            .coordinator()
+            .is_some_and(|c| !c.index().file_symbols("file:///scan_claimed/Base.pm").is_empty()),
+        "the open file must still reach the index"
+    );
+
+    // When the scan finishes, it makes the index Ready itself.
+    scanning.test_simulate_indexing_complete();
+    assert!(is_ready(&scanning));
     Ok(())
 }
 
@@ -3659,6 +3894,53 @@ fn open_save_source_generation_reopen_aba_rejects_prior_instance_work()
     Ok(())
 }
 
+/// The document store keeps the text of a closed file. Its version must not
+/// make the first edits after reopening look stale: other files would not see
+/// them until the new session had more edits than the old one.
+#[cfg(feature = "workspace")]
+#[test]
+fn edits_after_reopening_a_saved_file_reach_the_index() -> Result<(), Box<dyn std::error::Error>> {
+    use perl_tdd_support::must_some;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Reopened.pm");
+    let saved = "package Reopened;\nsub first_session { 1 }\n1;\n";
+    std::fs::write(&path, saved)?;
+    let uri = must_some(url::Url::from_file_path(&path).ok()).to_string();
+
+    let server = LspServer::new();
+    let open = || {
+        server.did_open(json!({
+            "textDocument": {"uri": uri, "languageId": "perl", "version": 1, "text": saved}
+        }))
+    };
+    let edit = |version: i32, text: &str| {
+        server.handle_did_change(Some(json!({
+            "textDocument": {"uri": uri, "version": version},
+            "contentChanges": [{"text": text}]
+        })))
+    };
+
+    open()?;
+    for version in 2..8 {
+        edit(version, &format!("package Reopened;\nsub draft_{version} {{ 1 }}\n1;\n"))?;
+    }
+    edit(8, saved)?;
+    server.handle_did_save(Some(json!({"textDocument": {"uri": uri}})))?;
+    server.handle_did_close(Some(json!({"textDocument": {"uri": uri}})))?;
+
+    open()?;
+    edit(2, "package Reopened;\nsub second_session { 1 }\n1;\n")?;
+
+    let symbols = must_some(server.coordinator()).index().file_symbols(&uri);
+    let names: Vec<&str> = symbols.iter().map(|symbol| symbol.name.as_str()).collect();
+    assert!(
+        names.contains(&"second_session") && !names.contains(&"first_session"),
+        "the index must follow the edits made after reopening; got {names:?}"
+    );
+    Ok(())
+}
+
 /// Save-with-text through the real async gap: while the save's post-parse
 /// side effects are held at the deterministic worker barrier, nothing current
 /// may leak; on release, the live commit publishes the accepted generation.
@@ -3905,5 +4187,105 @@ fn open_save_source_generation_zero_never_crosses_live_commit()
         "no workspace facts may appear for a skipped generation-zero save"
     );
 
+    Ok(())
+}
+
+/// Regression (#10332): when many open files change at once, the index must be
+/// usable again as soon as every one of them is indexed, and not before.
+#[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+#[test]
+fn a_burst_of_fifty_open_files_ends_with_a_complete_index() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::workspace_index::{DegradationReason, IndexPhase, IndexState};
+
+    let uri = |file: usize| format!("file:///burst/File{file}.pm");
+    let source = |file: usize, version: i32| {
+        format!("package File{file};\nsub added_{file}_in_{version} {{ 1 }}\n1;\n")
+    };
+    let is_storm = |state: IndexState| {
+        matches!(state, IndexState::Degraded { reason: DegradationReason::ParseStorm { .. }, .. })
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Before {
+        /// The first scan of the workspace has finished.
+        Ready,
+        /// The first scan of the workspace is still running.
+        Scanning,
+        /// No workspace folder, so nothing will ever scan.
+        NoScan,
+    }
+
+    for before in [Before::Ready, Before::Scanning, Before::NoScan] {
+        let server = LspServer::new();
+        let coordinator = server.coordinator().ok_or("workspace index")?;
+        match before {
+            Before::Ready => coordinator.transition_to_ready(0, 0),
+            Before::Scanning => {
+                server.indexing_in_progress.store(true, Ordering::SeqCst);
+                coordinator.transition_to_scanning();
+            }
+            Before::NoScan => {}
+        }
+        // One background thread, held back, so that all index updates queue up.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .build()?;
+        let _entered = runtime.enter();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        runtime.spawn_blocking(move || held.recv());
+
+        for file in 0..50 {
+            server.did_open(json!({ "textDocument": {
+                "uri": uri(file), "languageId": "perl", "version": 1, "text": source(file, 1)
+            }}))?;
+        }
+        assert!(is_storm(coordinator.state()), "fifty waiting files are a parse storm");
+        let last_version = if before == Before::NoScan { 1 } else { 2 };
+        if last_version == 2 {
+            // A second burst starts before the first one is indexed.
+            for file in 0..50 {
+                server.handle_did_change(Some(json!({
+                    "textDocument": { "uri": uri(file), "version": 2 },
+                    "contentChanges": [{ "text": source(file, 2) }]
+                })))?;
+            }
+            assert!(is_storm(coordinator.state()), "the second burst keeps the storm open");
+        }
+
+        release.send(())?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while is_storm(coordinator.state()) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        for file in 0..50 {
+            assert!(
+                coordinator
+                    .index()
+                    .file_symbols(&uri(file))
+                    .iter()
+                    .any(|symbol| symbol.name == format!("added_{file}_in_{last_version}")),
+                "file {file} must be indexed before the index leaves the storm"
+            );
+        }
+        let state = coordinator.state();
+        if before == Before::Scanning {
+            assert!(
+                matches!(state, IndexState::Building { phase: IndexPhase::Scanning, .. }),
+                "only the scan may declare the index complete; got {state:?}"
+            );
+        } else {
+            // Without a scan, the last file marks the index Ready just after
+            // it ends the storm.
+            while !matches!(coordinator.state(), IndexState::Ready { .. })
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(matches!(coordinator.state(), IndexState::Ready { .. }));
+        }
+    }
     Ok(())
 }

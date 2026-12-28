@@ -26,11 +26,8 @@ RUST_SMALL_KEY = ".github/workflows/em-ci-routed-rust.yml"
 
 
 DECLARED_REASON = (
-    "Advisory receipt-producing dedicated formatter context. "
-    "Live merge blocking is owned by the required Perl LSP Rust Small Result "
-    "path (#9127/#12320). Duplicate meta-shard fmt execution is retired by "
-    "#9959. Settings-app promotion of this context remains #7087 and is not "
-    "claimed here."
+    "Advisory receipt-producing dedicated formatter for manual diagnostics (#9959). "
+    "Perl LSP CI Result owns native formatting on PR and group subjects."
 )
 
 

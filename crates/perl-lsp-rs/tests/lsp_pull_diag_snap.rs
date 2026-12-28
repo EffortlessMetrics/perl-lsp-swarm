@@ -3,6 +3,10 @@
 //! These tests complement assertion-based diagnostics tests by snapshotting the
 //! response payload shape and key fields. This makes protocol-visible changes
 //! obvious during review.
+//!
+//! Use an empty temporary workspace for startup indexing. The default root
+//! `file:///workspace` can contain the entire checkout and build tree on CI.
+//! Keep the open-document URIs stable so the snapshots still check them.
 
 use insta::assert_yaml_snapshot;
 use serde_json::{Value, json};
@@ -40,8 +44,7 @@ my $x = 1;
 print $y;  # Undefined variable
 "#;
 
-    let mut harness = LspHarness::new();
-    harness.initialize(Some(json!({})))?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document(uri, content)?;
 
     let mut report = harness.request(
@@ -63,8 +66,7 @@ fn snapshot_document_diagnostic_unchanged_report() -> Result<(), Box<dyn std::er
 print "Hello, World!\\n";
 "#;
 
-    let mut harness = LspHarness::new();
-    harness.initialize(Some(json!({})))?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document(uri, content)?;
 
     let first = harness.request(
@@ -105,8 +107,7 @@ my $x = 1;
 print $y;  # Undefined variable after change
 "#;
 
-    let mut harness = LspHarness::new();
-    harness.initialize(Some(json!({})))?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
     harness.open_document(uri, initial_content)?;
 
     let first = harness.request(
@@ -137,8 +138,7 @@ print $y;  # Undefined variable after change
 
 #[test]
 fn snapshot_workspace_diagnostic_reports() -> Result<(), Box<dyn std::error::Error>> {
-    let mut harness = LspHarness::new();
-    harness.initialize(Some(json!({})))?;
+    let (mut harness, _workspace) = LspHarness::with_workspace(&[])?;
 
     harness.open_document(
         "file:///workspace-diagnostic-a.pl",

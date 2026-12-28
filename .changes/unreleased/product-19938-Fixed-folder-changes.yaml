@@ -1,0 +1,9 @@
+project: product
+component: Performance and reliability
+kind: Fixed
+body: "After you rename, move, copy or delete a folder, Go to Definition, Find References and workspace symbols follow the files to their new place without a restart."
+time: 2026-12-25T08:50:00Z
+custom:
+  PR: "19938"
+  Slug: folder-changes
+  Breaking: "no"

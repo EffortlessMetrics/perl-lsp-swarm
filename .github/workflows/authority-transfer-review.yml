@@ -2,7 +2,7 @@
 #
 # Connects the #11793 review-surface denominator (policy/review-surfaces.toml +
 # its checked projection docs/policy/REVIEW_SURFACES.md) to one stable advisory
-# GitHub check context named exactly `Authority Transfer Review`. For every PR
+# GitHub check context named exactly `Authority Transfer Review`. For governed PRs
 # targeting main the evaluator reports either the cheap deterministic
 # PASS_NOT_APPLICABLE route or per-row typed verdicts for governed surfaces.
 #
@@ -10,14 +10,10 @@
 # (scripts/ci/authority_transfer_review.py + scripts/ci/validate_review_surfaces.py,
 # both stdlib-only). The tool/source split below is explicit (#16174):
 #
-#   TOOL SOURCE — the evaluator scripts are read from a separate checkout of
-#   the default branch at its live tip, the same ref `pull_request_target`
-#   already trusts to supply this workflow file. They were previously read
-#   from the PR's recorded base SHA, which froze the tooling at PR-open time
-#   and exited 2 on every PR whose base predates decd96de6 (the commit that
-#   added workflow and script together) — the script was simply not in that
-#   tree, and `base.sha` never advances, so those PRs could not self-clear.
-#
+#   TOOL SOURCE — the evaluator comes from the default branch at its live
+#   tip. The outer pull_request workflow is candidate-controlled and read-only.
+#   This is advisory feedback, not independent enforcement.
+
 #   EVALUATION SUBJECT — unchanged. The judged base view is still the PR's
 #   exact recorded base SHA (proved below), the head is still the exact event
 #   head SHA, and candidate material is consumed strictly as bounded data.
@@ -53,8 +49,51 @@
 name: Authority Transfer Review
 
 on:
-  pull_request_target:
+  pull_request:
     branches: [main]
+    # Mirror the checked denominator in policy/review-surfaces.toml.
+    paths:
+      - '.ci/close-proof-contract/**'
+      - '.ci/public-api-baselines/**'
+      - '.ci/semantic-close-containment/**'
+      - '.github/CODEOWNERS'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/settings.yaml'
+      - '.github/workflows/authority-transfer-review.yml'
+      - '.github/workflows/review-receipt-retirement.yml'
+      - '.github/workflows/ripr.yml'
+      - '.github/workflows/semantic-close-containment.yml'
+      - 'crates/perl-lsp-rs-core/src/config/**'
+      - 'crates/perl-lsp-rs-core/src/configuration_authority/**'
+      - 'crates/perl-lsp-rs-core/src/providers/ai/**'
+      - 'crates/perl-lsp-rs-core/src/providers/testing/**'
+      - 'crates/perl-lsp-rs-core/src/runtime/limits/**'
+      - 'crates/perl-lsp-rs-core/src/tooling/perl_critic/**'
+      - 'docs/agents/CLOSE_PROOF_POLICY.md'
+      - 'docs/policy/REVIEW_SURFACES.md'
+      - 'docs/reference/CONFIGURATION_SCHEMA.md'
+      - 'fixtures/agent_review_packet/**'
+      - 'policy/review-surfaces.toml'
+      - 'policy/ripr-suppressions.toml'
+      - 'ripr.toml'
+      - 'schemas/agent_review_finding.v1.schema.json'
+      - 'schemas/agent_review_packet.v1.schema.json'
+      - 'schemas/perllsp-settings.schema.json'
+      - 'schemas/ripr-perl-facts-v1.schema.json'
+      - 'schemas/stage_closure_projection.v1.schema.json'
+      - 'scripts/ci/authority_transfer_review.py'
+      - 'scripts/ci/ripr_summary.py'
+      - 'scripts/ci/test_authority_transfer_review.py'
+      - 'scripts/ci/test_validate_review_surfaces.py'
+      - 'scripts/ci/validate_review_surfaces.py'
+      - 'xtask/src/bin/semantic-close-containment.rs'
+      - 'xtask/src/close_proof/**'
+      - 'xtask/src/tasks/agent_ledgers.rs'
+      - 'xtask/src/tasks/agent_review_packet.rs'
+      - 'xtask/src/tasks/pr_close_proof.rs'
+      - 'xtask/src/tasks/pr_ledger.rs'
+      - 'xtask/src/tasks/ripr_evidence.rs'
+      - 'xtask/tests/public_api_ratchet_tests.rs'
     types: [opened, edited, reopened, synchronize]
   workflow_dispatch: {}
 
@@ -71,7 +110,7 @@ jobs:
     # byte-stable across edits.
     name: Authority Transfer Review
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:
@@ -86,7 +125,7 @@ jobs:
           submodules: false
 
       - name: Prove exact base execution
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -105,7 +144,7 @@ jobs:
       - name: Checkout current tooling authority
         # TOOL SOURCE, not evaluation subject (#16174): the evaluator must be
         # the version that ships alongside this workflow file on the default
-        # branch. `pull_request_target` already executes THIS file from that
+        # branch. `pull_request` already executes THIS file from that
         # branch, so its tip is exactly as trusted as `base.sha` — only
         # newer — and this keeps the tooling self-consistent with the
         # workflow invoking it. The subject stays bound below: the exact
@@ -142,7 +181,7 @@ jobs:
           fi
 
       - name: Prove inert PR head identity
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -167,7 +206,7 @@ jobs:
           fi
 
       - name: Extract candidate tree as bounded data
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           CANDIDATE_TREE: ${{ runner.temp }}/authority-review-candidate-tree
@@ -213,7 +252,7 @@ jobs:
 
       - name: Build bounded changed-file list
         id: changed
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -250,7 +289,7 @@ jobs:
           echo "head_tree=${HEAD_TREE}" >> "$GITHUB_OUTPUT"
 
       - name: Publish advisory Authority Transfer Review context
-        if: github.event_name == 'pull_request_target'
+        if: github.event_name == 'pull_request'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -283,7 +322,7 @@ jobs:
           test -s "$RECEIPT"
 
       - name: Dispatch summary (no PR context to evaluate)
-        if: github.event_name != 'pull_request_target'
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           cat > "$GITHUB_STEP_SUMMARY" <<'EOF'
@@ -302,7 +341,7 @@ jobs:
         # closed at the evaluator step (`test -s`), so a missing file here is
         # a warn, not a second error obscuring the first (#16174 shape 3):
         # one instrument failure, one red.
-        if: always() && github.event_name == 'pull_request_target'
+        if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: authority-transfer-review-receipt

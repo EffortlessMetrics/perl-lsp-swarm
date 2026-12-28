@@ -1,0 +1,9 @@
+project: product
+component: Editor behavior
+kind: Fixed
+body: "Explain Provider Decision now says what the last request did: nothing found, workspace index not complete, text search only, refused or failed. High confidence is claimed only for proven answers. In VS Code, a failed rename shows its reason instead of \"No result.\""
+time: 2026-12-25T02:30:00Z
+custom:
+  PR: "19860"
+  Slug: honest-provider-result-explanations
+  Breaking: "no"

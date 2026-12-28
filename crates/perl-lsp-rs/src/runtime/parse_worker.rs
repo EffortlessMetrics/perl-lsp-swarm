@@ -893,8 +893,10 @@ impl ParseWorker {
             #[cfg(any(test, feature = "expose_lsp_test_api"))]
             let panic_injector = Arc::clone(&panic_injector);
 
-            let spawned =
-                thread::Builder::new().name(format!("parse-worker-{idx}")).spawn(move || {
+            let spawned = thread::Builder::new()
+                .name(format!("parse-worker-{idx}"))
+                .stack_size(super::ANALYSIS_STACK_BYTES)
+                .spawn(move || {
                     // `finish(&uri)` must run exactly once per dequeued job
                     // regardless of whether `process_job` panics -- a
                     // pathological input panicking inside the parser must
