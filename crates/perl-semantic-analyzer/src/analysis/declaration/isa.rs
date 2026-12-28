@@ -15,6 +15,12 @@ pub fn explicit_isa_at_call(
     package: &str,
     module: impl FnOnce() -> Option<Node>,
 ) -> Option<Vec<String>> {
+    // A qualified sub call (Pkg::foo()) is not a method dispatch.
+    let call = find_node_at_offset(ast, offset)?;
+    let NodeKind::MethodCall { object, method, .. } = &call.kind else { return None };
+    if !super::method_call_cursor_names_call(source, call, object, method, offset) {
+        return None;
+    }
     let targets_isa = |var: &Node| isa_owner(ast, source, var) == Some(package);
     let mut assignment = None;
     let mut future_assignment = false;
@@ -25,6 +31,29 @@ pub fn explicit_isa_at_call(
     while let Some((node, straight_line)) = stack.pop() {
         let before_call = node.location.end <= offset;
         let rhs = match &node.kind {
+            NodeKind::Program { statements } | NodeKind::Block { statements } => {
+                // Writes after a local declaration die at this block's end.
+                // Don't infer the value inside a dynamic scope.
+                let mut active = statements.as_slice();
+                if let Some(i) = statements.iter().position(|stmt| {
+                    let NodeKind::VariableDeclaration { declarator, variable, .. } = &stmt.kind
+                    else {
+                        return false;
+                    };
+                    declarator == "local"
+                        && targets_isa(match &variable.kind {
+                            NodeKind::Assignment { lhs, .. } => lhs,
+                            _ => variable,
+                        })
+                }) {
+                    if node.contains_offset(offset) && statements[i].location.start <= offset {
+                        return None;
+                    }
+                    active = &statements[..i];
+                }
+                stack.extend(active.iter().rev().map(|stmt| (stmt, straight_line)));
+                continue;
+            }
             // Where a sub is defined does not establish when it runs.
             NodeKind::Subroutine { .. } | NodeKind::Method { .. } | NodeKind::PhaseBlock { .. } => {
                 if node.contains_offset(offset) {
@@ -41,9 +70,26 @@ pub fn explicit_isa_at_call(
             NodeKind::VariableDeclaration {
                 declarator, variable, initializer: Some(rhs), ..
             } if declarator == "our" && targets_isa(variable) => rhs,
+            NodeKind::VariableListDeclaration {
+                declarator,
+                variables,
+                initializer: Some(rhs),
+                ..
+            } if declarator == "our"
+                && matches!(variables.as_slice(), [var] if targets_isa(var)) =>
+            {
+                rhs
+            }
             NodeKind::Assignment { lhs, rhs, op } if op == "=" && targets_isa(lhs) => rhs,
-            NodeKind::FunctionCall { name, args } if args.first().is_some_and(targets_isa) => {
-                if before_call {
+            NodeKind::FunctionCall { name, args }
+                if matches!(name.as_str(), "push" | "unshift" | "splice" | "pop" | "shift") =>
+            {
+                // push(@ISA, ...) wraps the arguments in one list node.
+                let args = match args.as_slice() {
+                    [Node { kind: NodeKind::ArrayLiteral { elements }, .. }] => elements,
+                    _ => args,
+                };
+                if before_call && args.first().is_some_and(targets_isa) {
                     uncertain |= !straight_line || !matches!(name.as_str(), "push" | "unshift");
                     updates.push((name, &args[1..]));
                 }
@@ -53,10 +99,7 @@ pub fn explicit_isa_at_call(
                 let direct = straight_line
                     && matches!(
                         node.kind,
-                        NodeKind::Program { .. }
-                            | NodeKind::Block { .. }
-                            | NodeKind::Package { .. }
-                            | NodeKind::ExpressionStatement { .. }
+                        NodeKind::Package { .. } | NodeKind::ExpressionStatement { .. }
                     );
                 stack.extend(node.children().into_iter().rev().map(|child| (child, direct)));
                 continue;
@@ -146,7 +189,9 @@ fn literal_parents(node: &Node, source: &str) -> Option<Vec<String>> {
         NodeKind::String { value, .. } => {
             let name = perl_parser_core::parse_quote_operator_content(value, "qq")
                 .or_else(|| perl_parser_core::parse_quote_operator_content(value, "q"))
-                .unwrap_or_else(|| value.trim_matches(['\'', '"']));
+                .or_else(|| value.strip_prefix('\'')?.strip_suffix('\''))
+                .or_else(|| value.strip_prefix('"')?.strip_suffix('"'))
+                .unwrap_or(value);
             perl_module::is_lookup_safe_module_name(name).then(|| vec![name.to_owned()])
         }
         // Perl's [] is an array reference, not a list of package names.

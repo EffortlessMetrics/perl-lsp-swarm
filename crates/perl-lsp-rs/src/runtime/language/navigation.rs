@@ -1232,10 +1232,15 @@ fn inherited_method_search(
                 })
                 .clone();
 
-            for related_package in related_packages {
-                if !visited.contains(&related_package) {
-                    queue.push_back(related_package);
+            let pending = related_packages.into_iter().filter(|name| !visited.contains(name));
+            if constrained {
+                // Perl's default search visits each replacement parent's
+                // ancestors before trying the next name in the list.
+                for name in pending.rev() {
+                    queue.push_front(name);
                 }
+            } else {
+                queue.extend(pending);
             }
         };
 
