@@ -1197,20 +1197,17 @@ fn inherited_method_search(
     let mut constrained = false;
     let mut visited = HashSet::from([receiver_pkg.to_string()]);
     let mut queue = VecDeque::new();
-    let mut related_package_cache: HashMap<String, Vec<String>> = HashMap::new();
 
     let mut enqueue_related_packages =
         |package_name: &str, queue: &mut VecDeque<String>, visited: &HashSet<String>| {
-            let related_packages = related_package_cache
-                .entry(package_name.to_string())
-                .or_insert_with(|| {
-                    let package_locations = workspace_index.find_definitions(package_name);
-                    if let Some(parents) = loaded.and_then(|selector| {
-                        selector.parents_at_call(workspace_index, package_name, &package_locations)
-                    }) {
-                        constrained = true;
-                        return parents;
-                    }
+            let related_packages = {
+                let package_locations = workspace_index.find_definitions(package_name);
+                if let Some(parents) = loaded.and_then(|selector| {
+                    selector.parents_at_call(workspace_index, package_name, &package_locations)
+                }) {
+                    constrained = true;
+                    parents
+                } else {
                     let sources = match loaded {
                         Some(loaded) => {
                             let uris: Vec<&str> = package_locations
@@ -1229,8 +1226,8 @@ fn inherited_method_search(
                         })
                         .find(|related| !related.is_empty())
                         .unwrap_or_default()
-                })
-                .clone();
+                }
+            };
 
             let pending = related_packages.into_iter().filter(|name| !visited.contains(name));
             if constrained {

@@ -25,6 +25,7 @@ pub fn explicit_isa_at_call(
     let mut assignment = None;
     let mut future_assignment = false;
     let mut imports = Vec::new();
+    let mut load = None;
     let mut updates = Vec::new();
     let mut uncertain = false;
     let mut stack = vec![(ast, true)];
@@ -61,6 +62,10 @@ pub fn explicit_isa_at_call(
                 }
                 continue;
             }
+            NodeKind::Use { module, .. } if module.split_whitespace().next() == Some(package) => {
+                load.get_or_insert(imports.len());
+                continue;
+            }
             NodeKind::Use { module, .. } if matches!(module.as_str(), "base" | "parent") => {
                 if current_package_at(ast, node.location.start) == package {
                     imports.push(node);
@@ -75,12 +80,21 @@ pub fn explicit_isa_at_call(
                 variables,
                 initializer: Some(rhs),
                 ..
-            } if declarator == "our"
-                && matches!(variables.as_slice(), [var] if targets_isa(var)) =>
-            {
+            } if declarator == "our" && variables.iter().any(targets_isa) => {
+                if variables.len() != 1 {
+                    uncertain |= before_call;
+                    continue;
+                }
                 rhs
             }
-            NodeKind::Assignment { lhs, rhs, op } if op == "=" && targets_isa(lhs) => rhs,
+            NodeKind::Assignment { lhs, rhs, op } if targets_isa(lhs) => {
+                if op != "=" || !matches!(lhs.kind, NodeKind::Variable { .. }) {
+                    // A slice or element write invalidates the previous list.
+                    uncertain |= before_call;
+                    continue;
+                }
+                rhs
+            }
             NodeKind::FunctionCall { name, args }
                 if matches!(name.as_str(), "push" | "unshift" | "splice" | "pop" | "shift") =>
             {
@@ -121,25 +135,30 @@ pub fn explicit_isa_at_call(
         Some(rhs) => literal_parents(rhs, source)?,
         None => Vec::new(),
     };
-    // A runtime assignment supersedes the module and all compile-time
-    // `use parent` statements. It does not undo role composition.
-    let mut roles = Vec::new();
-    if let Some(module) = module() {
-        for model in merge_reopened_class_models(&ClassModelBuilder::new().build(&module)) {
+    // Compile-time imports can fall on either side of a module that
+    // replaces @ISA. Let the existing package merger decide their effect.
+    let (early, late) = imports.split_at(load.unwrap_or_default());
+    let module = module();
+    let mut segments = Vec::new();
+    for part in early.iter().copied().chain(module.as_ref()).chain(late.iter().copied()) {
+        for mut model in ClassModelBuilder::new().build(part) {
+            if matches!(part.kind, NodeKind::Use { .. }) {
+                // The isolated import has no enclosing package node.
+                model.name = package.to_owned();
+            }
             if model.name == package {
-                if assignment.is_none() {
-                    parents = model.parents;
-                }
-                roles.extend(model.roles);
+                segments.push(model);
             }
         }
     }
-    if assignment.is_none() {
-        for import in imports {
-            for model in ClassModelBuilder::new().build(import) {
-                parents.extend(model.parents);
-            }
+    let mut roles = Vec::new();
+    for model in merge_reopened_class_models(&segments) {
+        // A runtime assignment supersedes compile-time parents, even if
+        // empty. It doesn't undo role composition.
+        if assignment.is_none() {
+            parents = model.parents;
         }
+        roles.extend(model.roles);
     }
     for (name, args) in updates {
         let mut names = Vec::new();
@@ -164,8 +183,13 @@ pub fn explicit_isa_at_call(
 // A bare @ISA can be lexical or refer to an earlier `our` binding that
 // survived a package switch. Use the same binding as go-to-declaration.
 fn isa_owner<'a>(ast: &'a Node, source: &str, variable: &'a Node) -> Option<&'a str> {
+    let (variable, expected) = match &variable.kind {
+        NodeKind::ArraySlice { target, .. } => (target.as_ref(), "@"),
+        NodeKind::Binary { op, left, .. } if op == "[]" => (left.as_ref(), "$"),
+        _ => (variable, "@"),
+    };
     let NodeKind::Variable { sigil, name } = &variable.kind else { return None };
-    if sigil != "@" {
+    if sigil != expected {
         return None;
     }
     if name != "ISA" {
