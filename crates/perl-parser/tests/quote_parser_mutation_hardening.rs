@@ -598,13 +598,20 @@ fn test_kill_mutation_comprehensive_logic_coverage() {
     );
     assert_eq!(modifiers, "", "No modifiers when missing second delimiter");
 
-    // Missing replacement terminator: the lenient reader still recovers the pattern.
+    // Missing replacement terminator: `s{test}extra` opens an alphanumeric
+    // replacement delimiter that never closes, which real Perl rejects
+    // ("Substitution replacement not terminated"), so the lenient reader
+    // reports the all-empty tuple it uses for a token it cannot parse instead
+    // of recovering a pattern and fabricating modifiers out of the tail.
     let incomplete = "s{test}extra";
     assert_eq!(
         extract_substitution_parts_strict(incomplete),
         Err(SubstitutionError::MissingClosingDelimiter)
     );
-    assert_eq!(extract_substitution_parts(incomplete).0, "test");
+    assert_eq!(
+        extract_substitution_parts(incomplete),
+        (String::new(), String::new(), String::new())
+    );
 
     // Check modifier filtering on a closed replacement, independently of recovery.
     let invalid_flags = "s{test}{replacement}extra";
