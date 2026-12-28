@@ -19,6 +19,9 @@
 //! undeclared version is ambiguous (the file may be targeting the
 //! system Perl).
 //!
+//! A construct that a loaded module makes valid is not reported either: see
+//! the `feature_providers` module for `use Try::Tiny;` and similar imports.
+//!
 //! # Perl 5.42 feature-gating
 //!
 //! In Perl 5.42 the `given`/`when`/`default` constructs and the smartmatch
@@ -40,6 +43,7 @@ use perl_pragma::{PerlVersion, PragmaQueryCursor, PragmaState, parse_perl_versio
 
 use super::super::internal_types::Diagnostic;
 use super::super::walker::walk_node;
+use super::feature_providers::{BUILTIN_COMPAT, FeatureProviders, INFIX_SMARTMATCH};
 use perl_diagnostics::codes::DiagnosticSeverity;
 
 /// Feature → minimum (major, minor) version table.
@@ -194,6 +198,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
         _ => return,
     };
 
+    let providers = FeatureProviders::new(node, source);
     let mut declared_version: Option<PerlVersion> = None;
     let mut source_version_declared = false;
     let mut builtin_imports: Vec<String> = Vec::new();
@@ -258,7 +263,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 // carved out of the silence, since without the feature the
                 // list is a prototype and binds no signature parameters.
                 // All other arms stay silent.
-                check_undeclared_signatures(node, pragma_map, diagnostics);
+                check_undeclared_signatures(node, pragma_map, &providers, diagnostics);
                 return;
             };
             if contains_source_version_declaration(node) {
@@ -278,6 +283,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
     walk_node(node, &mut |n| {
         let pragma_state = pragma_cursor.state_for_offset(pragma_map, n.location.start);
         let postfix_deref = postfix_deref_spelling(n, source);
+        let module_supplies = |feature: &str| providers.supplies(feature, n.location.start);
 
         match &n.kind {
             // `class Foo { }` — the `class` feature shipped in v5.38 and is still
@@ -289,7 +295,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 let min_version = CLASS_MIN_VERSION;
                 let version_ok = declared_version >= min_version;
                 let feature_ok = pragma_state.has_feature("class");
-                if !version_ok || !feature_ok {
+                if (!version_ok || !feature_ok) && !module_supplies("class") {
                     diagnostics.push(make_experimental_feature_diagnostic(
                         n,
                         "class",
@@ -327,7 +333,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 let min_version = PerlVersion::new(5, 40);
                 let version_ok = declared_version >= min_version;
                 let feature_ok = pragma_state.has_feature("class");
-                if !version_ok || !feature_ok {
+                if (!version_ok || !feature_ok) && !module_supplies("class") {
                     let declared =
                         format!("v{}.{}", declared_version.major, declared_version.minor);
                     let suggestion = match (version_ok, feature_ok) {
@@ -372,12 +378,12 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 if declared_version >= GIVEN_WHEN_FEATURE_GATE_VERSION {
                     // Perl 5.42+: switch is no longer in the default bundle.
                     // Emit a Warning (never Error) when the feature is not enabled.
-                    if !pragma_state.has_feature("switch") {
+                    if !pragma_state.has_feature("switch") && !module_supplies("switch") {
                         diagnostics.push(make_given_when_feature_diagnostic(n, declared_version));
                     }
                 } else if declared_version >= GIVEN_WHEN_DEPRECATION_VERSION {
                     diagnostics.push(make_given_when_default_diagnostic(n, declared_version));
-                } else if !pragma_state.has_feature("switch") {
+                } else if !pragma_state.has_feature("switch") && !module_supplies("switch") {
                     let min = feature_min_version("switch");
                     // The pragma is `switch`, not the construct name: perl
                     // rejects `use feature "given";`.
@@ -401,7 +407,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 let min_version = TRY_MIN_VERSION;
                 let version_ok = declared_version >= min_version;
                 let feature_ok = pragma_state.has_feature("try");
-                if !version_ok || !feature_ok {
+                if (!version_ok || !feature_ok) && !module_supplies("try") {
                     diagnostics.push(make_experimental_feature_diagnostic(
                         n,
                         "try/catch",
@@ -415,7 +421,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
 
             // `say` function call — requires v5.10
             NodeKind::FunctionCall { name, .. }
-                if name == "say" && !pragma_state.has_feature("say") =>
+                if name == "say" && !pragma_state.has_feature("say") && !module_supplies("say") =>
             {
                 let min = feature_min_version("say");
                 diagnostics.push(make_diagnostic(n, "say", Some("say"), declared_version, min));
@@ -429,7 +435,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 let min_version = DEFER_MIN_VERSION;
                 let version_ok = declared_version >= min_version;
                 let feature_ok = pragma_state.has_feature("defer");
-                if !version_ok || !feature_ok {
+                if (!version_ok || !feature_ok) && !module_supplies("defer") {
                     diagnostics.push(make_experimental_feature_diagnostic(
                         n,
                         "defer",
@@ -446,7 +452,11 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 let min = builtin_min_version(builtin_name);
                 let imported = builtin_imports.iter().any(|import| import == builtin_name);
 
-                if declared_version < min && !builtin_bundle_declared && !imported {
+                if declared_version < min
+                    && !builtin_bundle_declared
+                    && !imported
+                    && !module_supplies(BUILTIN_COMPAT)
+                {
                     // No `use feature` pragma enables a `builtin::` function:
                     // on v5.38 `use builtin 'inf';` fails with
                     // `'inf' is not recognised as a builtin function`.
@@ -493,7 +503,9 @@ pub(crate) fn check_version_compat_with_pragma_map(
 
             // `state $x` declaration — requires v5.10
             NodeKind::VariableDeclaration { declarator, .. }
-                if declarator == "state" && !pragma_state.has_feature("state") =>
+                if declarator == "state"
+                    && !pragma_state.has_feature("state")
+                    && !module_supplies("state") =>
             {
                 let min = feature_min_version("state");
                 diagnostics.push(make_diagnostic(n, "state", Some("state"), declared_version, min));
@@ -542,7 +554,8 @@ pub(crate) fn check_version_compat_with_pragma_map(
                 if let Some((_, expression_range)) = postfix_deref {
                     let enabled = declared_version >= POSTDEREF_UNCONDITIONAL_VERSION
                         || pragma_state.has_feature("postfix_deref")
-                        || pragma_state.has_feature("postderef");
+                        || pragma_state.has_feature("postderef")
+                        || module_supplies("postderef");
                     if !enabled {
                         let min = feature_min_version("postfix_deref");
                         let mut diagnostic = make_diagnostic(
@@ -569,7 +582,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
             // match. A signed plain sub in a class therefore still needs the
             // `signatures` feature.
             NodeKind::Subroutine { signature: Some(_), .. }
-                if !pragma_state.has_feature("signatures") =>
+                if !pragma_state.has_feature("signatures") && !module_supplies("signatures") =>
             {
                 let min = feature_min_version("signatures");
                 diagnostics.push(make_diagnostic(
@@ -582,7 +595,9 @@ pub(crate) fn check_version_compat_with_pragma_map(
             }
 
             // `$obj isa 'ClassName'` — infix operator; stable at v5.36
-            NodeKind::Binary { op, .. } if op == "isa" && !pragma_state.has_feature("isa") => {
+            NodeKind::Binary { op, .. }
+                if op == "isa" && !pragma_state.has_feature("isa") && !module_supplies("isa") =>
+            {
                 let min = feature_min_version("isa");
                 diagnostics.push(make_diagnostic(n, "isa", Some("isa"), declared_version, min));
             }
@@ -590,17 +605,20 @@ pub(crate) fn check_version_compat_with_pragma_map(
             // Smartmatch operator `~~` — enabled by `use feature 'switch'` in v5.10+,
             // deprecated in v5.38, and became feature-gated (not removed) in v5.42.
             // In 5.42+ the `smartmatch` feature (not `switch`) gates the operator.
-            NodeKind::Binary { op, .. } if op == "~~" => {
+            NodeKind::Binary { op, .. } if op == "~~" && !module_supplies(INFIX_SMARTMATCH) => {
                 if declared_version >= SMARTMATCH_FEATURE_GATE_VERSION {
                     // Perl 5.42+: smartmatch is no longer in the default bundle.
                     // Emit a Warning (never Error) when the feature is not enabled.
-                    if !pragma_state.has_feature("smartmatch") {
+                    if !pragma_state.has_feature("smartmatch") && !module_supplies("smartmatch") {
                         diagnostics
                             .push(make_smartmatch_feature_gate_diagnostic(n, declared_version));
                     }
                 } else if declared_version >= SMARTMATCH_DEPRECATION_VERSION {
                     diagnostics.push(make_smartmatch_diagnostic(n, declared_version));
-                } else if !pragma_state.has_feature("switch") {
+                } else if !pragma_state.has_feature("switch")
+                    && !module_supplies("switch")
+                    && !module_supplies("smartmatch")
+                {
                     diagnostics.push(make_smartmatch_feature_diagnostic(n, declared_version));
                 }
             }
@@ -649,6 +667,7 @@ pub(crate) fn check_version_compat_with_pragma_map(
 fn check_undeclared_signatures(
     node: &Node,
     pragma_map: &[(std::ops::Range<usize>, PragmaState)],
+    providers: &FeatureProviders<'_>,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut pragma_cursor = PragmaQueryCursor::new();
@@ -657,7 +676,9 @@ fn check_undeclared_signatures(
             return;
         }
         let pragma_state = pragma_cursor.state_for_offset(pragma_map, n.location.start);
-        if pragma_state.has_feature("signatures") {
+        if pragma_state.has_feature("signatures")
+            || providers.supplies("signatures", n.location.start)
+        {
             return;
         }
         diagnostics.push(make_undeclared_signatures_diagnostic(n));

@@ -19,7 +19,7 @@
 use perl_semantic_facts::{
     AnchorId, EdgeKind, EntityId, FileId, OccurrenceId, OccurrenceKind, ReferenceEdge,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::workspace::workspace_index::FileFactShard;
@@ -203,28 +203,33 @@ impl ReferenceIndex {
     /// This is the "remove" half of incremental re-indexing: call this before
     /// [`add_file`](Self::add_file) with the updated shard.
     pub fn remove_file(&mut self, source_uri: &str) {
-        let file_id = match self.indexed_files.remove(source_uri) {
-            Some(id) => id,
-            None => return,
-        };
+        self.remove_files(&HashSet::from([source_uri]));
+    }
 
-        // Retain only entries from other files.
-        for refs in self.references_by_name.values_mut() {
-            refs.retain(|r| r.file_id != file_id);
+    /// Remove the entries of several files in one pass over the index.
+    pub(crate) fn remove_files(&mut self, source_uris: &HashSet<&str>) {
+        let removed: HashSet<FileId> =
+            source_uris.iter().filter_map(|uri| self.indexed_files.remove(*uri)).collect();
+        if removed.is_empty() {
+            return;
         }
-        // Remove empty buckets to keep the map tidy.
-        self.references_by_name.retain(|_, v| !v.is_empty());
 
-        for refs in self.references_by_entity.values_mut() {
-            refs.retain(|r| r.file_id != file_id);
-        }
-        self.references_by_entity.retain(|_, v| !v.is_empty());
+        // Retain only entries from other files, and drop empty buckets to keep
+        // the maps tidy.
+        self.references_by_name.retain(|_, refs| {
+            refs.retain(|r| !removed.contains(&r.file_id));
+            !refs.is_empty()
+        });
+        self.references_by_entity.retain(|_, refs| {
+            refs.retain(|r| !removed.contains(&r.file_id));
+            !refs.is_empty()
+        });
 
         // Unresolved buckets need no element filter: unlike a name or entity
         // key, which can legitimately hold rows from several files, this key
         // carries the `file_id` its rows were inserted with, so a bucket is
         // wholly owned by one file and the key alone decides.
-        self.unresolved_by_occurrence.retain(|key, _| key.file_id != file_id);
+        self.unresolved_by_occurrence.retain(|key, _| !removed.contains(&key.file_id));
     }
 
     /// Look up all reference edges for a given symbol key (bare or qualified name).

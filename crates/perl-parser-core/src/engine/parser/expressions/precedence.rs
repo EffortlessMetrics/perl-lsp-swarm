@@ -230,17 +230,6 @@ impl<'a> Parser<'a> {
 
     /// Parse assignment expression
     fn parse_assignment(&mut self) -> ParseResult<Node> {
-        self.parse_assignment_with_ternary_tail(true)
-    }
-
-    /// Parse an operand whose caller owns following comma/fat-arrow separators.
-    /// Only the unparenthesized ternary else tail inherits this boundary; the
-    /// colon-delimited then branch and nested groups establish their own context.
-    fn parse_assignment_before_separator(&mut self) -> ParseResult<Node> {
-        self.parse_assignment_with_ternary_tail(false)
-    }
-
-    fn parse_assignment_with_ternary_tail(&mut self, collect_else_list: bool) -> ParseResult<Node> {
         // NOTE (#13932 reconstruction): no early `not` dispatch here.
         // Word `not` enters through parse_unary so the levels above
         // still run after `parse_word_not_expr` returns. The
@@ -255,14 +244,14 @@ impl<'a> Parser<'a> {
             return self.parse_return_expr();
         }
 
-        let mut expr = self.parse_ternary_with_tail(collect_else_list)?;
+        let mut expr = self.parse_ternary()?;
 
         if let Some((op, op_start)) = self.consume_assignment_operator()? {
             // The RHS can be a 'not' expression, or missing (recovery)
             let rhs = if let Some(missing) = self.recover_missing_infix_rhs(op_start) {
                 missing
             } else {
-                self.parse_assignment_with_ternary_tail(collect_else_list)?
+                self.with_recursion_guard(|s| s.parse_assignment())?
             };
             let start = expr.location.start;
             let end = rhs.location.end;
@@ -287,71 +276,56 @@ impl<'a> Parser<'a> {
     /// expression between `?` and `:` may contain assignment operators
     /// (e.g. `$a ? $b = 1 : $c`).  The then-branch therefore uses
     /// `parse_assignment` which recurses into `parse_ternary` for nested
-    /// conditionals.  The else-branch uses `parse_ternary` directly so that
-    /// chained ternaries (`$a ? $b : $c ? $d : $e`) are right-associative
-    /// without accidentally capturing a surrounding assignment.
+    /// conditionals.  The else-branch stops at the next `:`-chained conditional
+    /// so that `$a ? $b : $c ? $d : $e` is right-associative without
+    /// accidentally capturing a surrounding assignment, and at a comma or fat
+    /// arrow, which separate elements of whatever list holds the conditional.
     fn parse_ternary(&mut self) -> ParseResult<Node> {
-        self.parse_ternary_with_tail(true)
+        let condition = self.parse_range()?;
+        self.parse_ternary_with(condition)
     }
 
-    fn parse_ternary_with_tail(&mut self, collect_else_list: bool) -> ParseResult<Node> {
-        let mut expr = self.parse_range()?;
-
-        if self.peek_kind() == Some(TokenKind::Question) {
+    /// Continue parsing a ternary conditional when we already have the condition
+    /// expression.  The statement-level named-unary tail also enters here so that
+    /// `defined $var ? then : else` is correctly wrapped in a Ternary node.
+    ///
+    /// An else-chain is a loop, not recursion: generated lookup code chains
+    /// hundreds of arms.
+    fn parse_ternary_with(&mut self, mut expr: Node) -> ParseResult<Node> {
+        let mut arms = Vec::new();
+        while self.peek_kind() == Some(TokenKind::Question) {
             self.advance_token()?; // consume ?
             // The then-branch (between ? and :) allows full assignment
-            // expressions because : acts as a terminator.  parse_assignment
-            // calls parse_ternary internally, so nested ternaries still work.
-            let then_expr = self.parse_assignment()?;
+            // expressions because : acts as a terminator.
+            let then_expr = self.with_recursion_guard(|s| s.parse_assignment())?;
             // Fat-comma pair as then-branch: `$cond ? key => val : ...`
             // parse_assignment returns only the first element; collect any
             // trailing fat-arrow / comma continuation stopping before `:`.
             let then_expr = self.collect_fat_arrow_ternary_branch(then_expr)?;
             self.expect(TokenKind::Colon)?;
-            let else_expr = self.parse_ternary_with_tail(collect_else_list)?;
-            // Likewise for the else-branch.
-            let else_expr = if collect_else_list {
-                self.collect_fat_arrow_ternary_branch(else_expr)?
-            } else {
-                else_expr
-            };
+            arms.push((expr, then_expr));
+            expr = self.parse_range()?;
+        }
 
-            let start = expr.location.start;
-            let end = else_expr.location.end;
-
+        // `$cond ? $x : key => val` quotes `key`, as any bareword before `=>`.
+        if !arms.is_empty()
+            && self.peek_kind() == Some(TokenKind::FatArrow)
+            && let NodeKind::Identifier { name } = &expr.kind
+        {
             expr = self.charge_node(
-                NodeKind::Ternary {
-                    condition: Box::new(expr),
-                    then_expr: Box::new(then_expr),
-                    else_expr: Box::new(else_expr),
-                },
-                SourceLocation { start, end },
+                NodeKind::String { value: name.clone(), interpolated: false },
+                expr.location,
             )?;
         }
 
-        Ok(expr)
-    }
-
-    /// Continue parsing ternary conditional when we already have the condition
-    /// expression.  Used by the statement-level named-unary tail so that
-    /// `defined $var ? then : else` is correctly wrapped in a Ternary node.
-    fn parse_ternary_with(&mut self, mut expr: Node) -> ParseResult<Node> {
-        if self.peek_kind() == Some(TokenKind::Question) {
-            self.advance_token()?; // consume ?
-            let then_expr = self.parse_assignment()?;
-            let then_expr = self.collect_fat_arrow_ternary_branch(then_expr)?;
-            self.expect(TokenKind::Colon)?;
-            let else_expr = self.parse_ternary()?;
-            let else_expr = self.collect_fat_arrow_ternary_branch(else_expr)?;
-
-            let start = expr.location.start;
-            let end = else_expr.location.end;
-
+        let end = expr.location.end;
+        for (condition, then_expr) in arms.into_iter().rev() {
+            let start = condition.location.start;
             expr = self.charge_node(
                 NodeKind::Ternary {
-                    condition: Box::new(expr),
+                    condition: Box::new(condition),
                     then_expr: Box::new(then_expr),
-                    else_expr: Box::new(else_expr),
+                    else_expr: Box::new(expr),
                 },
                 SourceLocation { start, end },
             )?;

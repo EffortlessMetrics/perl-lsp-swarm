@@ -2,9 +2,7 @@
 //! walks on left-deep binary trees overflowed small stacks during statement
 //! terminator handling. These inputs must complete without process abort.
 
-mod cpan_test_helpers;
-
-use perl_parser_core::{Node, NodeKind, Parser};
+use perl_parser_core::{ParseError, Parser};
 use perl_tdd_support::must_with;
 use std::thread;
 
@@ -19,60 +17,18 @@ fn build_add_chain(terms: usize) -> String {
     format!("my $x = {};", expr)
 }
 
-fn assert_ast_clean_iterative(root: &Node) {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if matches!(
-            &node.kind,
-            NodeKind::Error { .. }
-                | NodeKind::MissingExpression
-                | NodeKind::MissingStatement
-                | NodeKind::MissingIdentifier
-                | NodeKind::MissingBlock
-        ) {
-            panic!("unexpected AST error node: {}", node.kind.kind_name());
-        }
-        stack.extend(node.children());
-    }
-}
-
-fn count_binary_ops_iterative(root: &Node, op: &str) -> usize {
-    let mut stack = vec![root];
-    let mut count = 0usize;
-    while let Some(node) = stack.pop() {
-        if matches!(&node.kind, NodeKind::Binary { op: node_op, .. } if node_op == op) {
-            count += 1;
-        }
-        stack.extend(node.children());
-    }
-    count
-}
-
-fn parse_and_validate_on_one_mib_stack(
-    source: &str,
-    expected_binary_op_count: Option<(&'static str, usize)>,
-) -> Result<(), String> {
+/// The chain is parsed to its end, so the statement-terminator walks run on the
+/// full tree, and is then refused as too deep for recursive consumers.
+fn assert_refused_on_one_mib_stack(source: &str, operators: usize) -> Result<(), String> {
     let source = source.to_owned();
     let handle = thread::Builder::new()
         .stack_size(ONE_MIB_STACK)
-        .spawn(move || {
-            let mut parser = Parser::new(&source);
-            let ast = parser.parse().map_err(|e| format!("parse returned error: {e:?}"))?;
-            if !parser.get_errors().is_empty() {
-                return Err(format!("unexpected parser diagnostics: {:?}", parser.get_errors()));
-            }
-            assert_ast_clean_iterative(&ast);
-            if let Some((op, expected)) = expected_binary_op_count {
-                let got = count_binary_ops_iterative(&ast, op);
-                if got != expected {
-                    return Err(format!("expected {expected} `{op}` binaries, got {got}"));
-                }
-            }
-            Ok(())
-        })
+        .spawn(move || Parser::new(&source).parse())
         .map_err(|e| format!("failed to spawn parser thread: {e}"))?;
     match handle.join() {
-        Ok(result) => result,
+        // Program, declaration, one level per operator, and the operand.
+        Ok(Err(ParseError::TreeDepthExceeded { depth, .. })) if depth == operators + 3 => Ok(()),
+        Ok(other) => Err(format!("expected a depth refusal, got {:?}", other.err())),
         Err(_) => Err("parser thread aborted (likely stack overflow)".into()),
     }
 }
@@ -80,10 +36,7 @@ fn parse_and_validate_on_one_mib_stack(
 #[test]
 fn deep_add_chain_does_not_abort_on_statement_terminator_walk() {
     must_with(
-        parse_and_validate_on_one_mib_stack(
-            &build_add_chain(DEEP_TERMS),
-            Some(("+", DEEP_TERMS - 1)),
-        ),
+        assert_refused_on_one_mib_stack(&build_add_chain(DEEP_TERMS), DEEP_TERMS - 1),
         "left-deep addition chain must not overflow the stack",
     );
 }
@@ -96,7 +49,7 @@ fn deep_dot_chain_does_not_abort_on_statement_terminator_walk() {
     }
     let source = format!("my $x = {};", expr);
     must_with(
-        parse_and_validate_on_one_mib_stack(&source, Some((".", DEEP_TERMS))),
+        assert_refused_on_one_mib_stack(&source, DEEP_TERMS),
         "left-deep concatenation chain must not overflow the stack",
     );
 }
@@ -109,7 +62,7 @@ fn deep_and_chain_does_not_abort_on_statement_terminator_walk() {
     }
     let source = format!("my $x = {};", expr);
     must_with(
-        parse_and_validate_on_one_mib_stack(&source, Some(("&&", DEEP_TERMS))),
+        assert_refused_on_one_mib_stack(&source, DEEP_TERMS),
         "left-deep logical-and chain must not overflow the stack",
     );
 }
@@ -122,7 +75,7 @@ fn deep_identifier_left_shift_and_chain_does_not_abort_on_statement_terminator_w
     }
     let source = format!("my $x = {};", expr);
     must_with(
-        parse_and_validate_on_one_mib_stack(&source, Some(("&&", DEEP_TERMS))),
+        assert_refused_on_one_mib_stack(&source, DEEP_TERMS + 1),
         "identifier-left-shift with deep && chain must not overflow the stack",
     );
 }

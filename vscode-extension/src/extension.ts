@@ -2728,6 +2728,7 @@ export function createLanguageClient(serverPath: string): LanguageClient {
           async () => next(document, position, newName, token),
           null,
           'safe_refusal',
+          'propagate',
         );
       },
       provideCodeLenses: async (document, token, next) => {
@@ -3014,6 +3015,9 @@ async function settleMiddlewareProviderCall<T>(
   call: () => Promise<T>,
   fallback: T,
   emptyOutcome: 'legitimate_empty' | 'safe_refusal' = 'legitimate_empty',
+  // VS Code shows a rejected rename's message to the user. For a request the
+  // user did not explicitly make, an error would only be noise.
+  onFailure: 'use_fallback' | 'propagate' = 'use_fallback',
 ): Promise<T> {
   const settlement = await settleLspProviderCallWithDisposition(call, fallback);
   if (settlement.kind === 'returned') {
@@ -3022,6 +3026,9 @@ async function settleMiddlewareProviderCall<T>(
     );
   } else if (settlement.kind === 'failed') {
     safelyObserveProviderOutcome(() => handleLspProviderError(label, settlement.error));
+    if (onFailure === 'propagate') {
+      throw settlement.error;
+    }
   }
   return settlement.wireValue;
 }

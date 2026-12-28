@@ -57,6 +57,7 @@ fn parse_error_kind(error: &ParseError) -> String {
         ParseError::UnclosedDelimiter { .. } => "unclosed_delimiter".to_owned(),
         ParseError::InvalidRegex { .. } => "invalid_regex".to_owned(),
         ParseError::NestingTooDeep { .. } => "nesting_too_deep".to_owned(),
+        ParseError::TreeDepthExceeded { .. } => "tree_depth_exceeded".to_owned(),
         ParseError::Cancelled => "cancelled".to_owned(),
         ParseError::Recovered { .. } => "recovered".to_owned(),
         other => format!("unknown:{other:?}"),

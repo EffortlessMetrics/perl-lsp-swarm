@@ -71,6 +71,7 @@ jobs:
           path: ./book/book
 
   deploy:
+    timeout-minutes: 10
     permissions:
       contents: read
       pages: write

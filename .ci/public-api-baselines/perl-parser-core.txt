@@ -616,6 +616,10 @@ pub perl_parser_core::engine::error::ParseError::RecursionLimit
 pub perl_parser_core::engine::error::ParseError::SyntaxError
 pub perl_parser_core::engine::error::ParseError::SyntaxError::location: usize
 pub perl_parser_core::engine::error::ParseError::SyntaxError::message: alloc::string::String
+pub perl_parser_core::engine::error::ParseError::TreeDepthExceeded
+pub perl_parser_core::engine::error::ParseError::TreeDepthExceeded::depth: usize
+pub perl_parser_core::engine::error::ParseError::TreeDepthExceeded::location: usize
+pub perl_parser_core::engine::error::ParseError::TreeDepthExceeded::max_depth: usize
 pub perl_parser_core::engine::error::ParseError::UnclosedDelimiter
 pub perl_parser_core::engine::error::ParseError::UnclosedDelimiter::delimiter: char
 pub perl_parser_core::engine::error::ParseError::UnexpectedEof
@@ -1283,6 +1287,10 @@ pub perl_parser_core::error::ParseError::RecursionLimit
 pub perl_parser_core::error::ParseError::SyntaxError
 pub perl_parser_core::error::ParseError::SyntaxError::location: usize
 pub perl_parser_core::error::ParseError::SyntaxError::message: alloc::string::String
+pub perl_parser_core::error::ParseError::TreeDepthExceeded
+pub perl_parser_core::error::ParseError::TreeDepthExceeded::depth: usize
+pub perl_parser_core::error::ParseError::TreeDepthExceeded::location: usize
+pub perl_parser_core::error::ParseError::TreeDepthExceeded::max_depth: usize
 pub perl_parser_core::error::ParseError::UnclosedDelimiter
 pub perl_parser_core::error::ParseError::UnclosedDelimiter::delimiter: char
 pub perl_parser_core::error::ParseError::UnexpectedEof
@@ -4433,6 +4441,10 @@ pub perl_parser_core::syntax::error::ParseError::RecursionLimit
 pub perl_parser_core::syntax::error::ParseError::SyntaxError
 pub perl_parser_core::syntax::error::ParseError::SyntaxError::location: usize
 pub perl_parser_core::syntax::error::ParseError::SyntaxError::message: alloc::string::String
+pub perl_parser_core::syntax::error::ParseError::TreeDepthExceeded
+pub perl_parser_core::syntax::error::ParseError::TreeDepthExceeded::depth: usize
+pub perl_parser_core::syntax::error::ParseError::TreeDepthExceeded::location: usize
+pub perl_parser_core::syntax::error::ParseError::TreeDepthExceeded::max_depth: usize
 pub perl_parser_core::syntax::error::ParseError::UnclosedDelimiter
 pub perl_parser_core::syntax::error::ParseError::UnclosedDelimiter::delimiter: char
 pub perl_parser_core::syntax::error::ParseError::UnexpectedEof
@@ -5450,6 +5462,10 @@ pub perl_parser_core::ParseError::RecursionLimit
 pub perl_parser_core::ParseError::SyntaxError
 pub perl_parser_core::ParseError::SyntaxError::location: usize
 pub perl_parser_core::ParseError::SyntaxError::message: alloc::string::String
+pub perl_parser_core::ParseError::TreeDepthExceeded
+pub perl_parser_core::ParseError::TreeDepthExceeded::depth: usize
+pub perl_parser_core::ParseError::TreeDepthExceeded::location: usize
+pub perl_parser_core::ParseError::TreeDepthExceeded::max_depth: usize
 pub perl_parser_core::ParseError::UnclosedDelimiter
 pub perl_parser_core::ParseError::UnclosedDelimiter::delimiter: char
 pub perl_parser_core::ParseError::UnexpectedEof

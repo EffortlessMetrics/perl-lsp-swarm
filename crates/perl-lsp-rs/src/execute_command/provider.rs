@@ -13,6 +13,7 @@ use perl_lsp_rs_core::providers::{
     ProviderDecisionFactSource, ProviderDecisionFallback, ProviderDecisionFreshness,
     ProviderDecisionOutcome, ProviderDecisionProvider, ProviderDecisionReason,
     ProviderDecisionRequestPosition, format_provider_decision_explanation,
+    format_provider_request_outcome,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -387,9 +388,6 @@ impl ExecuteCommandProvider {
         }
 
         let mut explanation = default_provider_decision_explanation(request.provider);
-        // Capture only the defaults. Request evidence stays outside the policy
-        // heading; receipt and scenario identity stay in the structured response.
-        let policy_summary = format_provider_decision_explanation(&explanation);
 
         if let Some(receipt_id) = request.receipt_id {
             validate_explanation_echo(&receipt_id, "receipt_id")?;
@@ -410,28 +408,16 @@ impl ExecuteCommandProvider {
         }
 
         let request_position = request.request_position;
-        // These top-level defaults describe provider policy, not a recorded
-        // request outcome. Keep attached evidence distinct in the editor message.
-        let request_evidence = if let Some(receipt) = &explanation.request_receipt {
-            let freshness = receipt.get("freshness").and_then(|value| {
-                serde_json::from_value::<ProviderDecisionFreshness>(value.clone()).ok()
-            });
-            let label = match freshness {
-                Some(ProviderDecisionFreshness::Fresh) => "fresh",
-                Some(ProviderDecisionFreshness::Stale) => "stale",
-                Some(ProviderDecisionFreshness::NotApplicable) => "not applicable",
-                _ => "unknown",
-            };
-            let mut evidence = format!("Attached request freshness: {label}.");
-            if let Some(detail) = receipt.get("user_message").and_then(Value::as_str) {
-                evidence.push_str(&format!("\nRequest detail: {detail}"));
-            }
-            evidence
-        } else {
-            "No request evidence is attached.".to_string()
+        // The top-level defaults describe provider policy, not a recorded
+        // request outcome. With evidence attached, the message describes only
+        // that request: a policy default next to it would read as its result.
+        let user_message = match &explanation.request_receipt {
+            Some(receipt) => format_provider_request_outcome(explanation.provider, receipt),
+            None => format!(
+                "No request evidence is attached.\nProvider policy summary:\n{}",
+                format_provider_decision_explanation(&explanation)
+            ),
         };
-        let user_message =
-            format!("{request_evidence}\nProvider policy summary:\n{policy_summary}");
         explanation = explanation.with_user_message(user_message);
         let copyable_payload = ProviderDecisionCopyablePayload::from_explanation(
             &explanation,

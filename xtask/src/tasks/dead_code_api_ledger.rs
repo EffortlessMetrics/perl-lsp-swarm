@@ -1243,6 +1243,13 @@ fn validate_consumers(root: &Path, ledger: &Ledger, violations: &mut Vec<String>
         }
     }
 
+    // Only the pure per-file classification can be shared in a test process.
+    // Enumeration, reads, exemptions and policy comparisons stay live.
+    #[cfg(test)]
+    let classify = tests::classify_input;
+    #[cfg(not(test))]
+    let classify = references_surface;
+
     let mut found = BTreeSet::new();
     let mut declared_unparseable_seen = BTreeSet::new();
     for scan_root in CONSUMER_SCAN_ROOTS {
@@ -1302,7 +1309,7 @@ fn validate_consumers(root: &Path, ledger: &Ledger, violations: &mut Vec<String>
                 continue;
             }
             let inside_owning_crate = display.starts_with("crates/perl-parser/");
-            match references_surface(&text, inside_owning_crate) {
+            match classify(&text, inside_owning_crate) {
                 Ok(true) => {
                     found.insert(display.clone());
                 }
@@ -2402,6 +2409,148 @@ fn require_member_owned(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type Classification = std::result::Result<bool, String>;
+    type Inputs = (bool, [u8; 32]);
+    type Entries = BTreeMap<Inputs, Arc<OnceLock<Classification>>>;
+
+    // A tracked positive and the dropped-consumer falsifier both scan the
+    // entire tree. Keep only the answer for those exact inputs, never a
+    // path, an AST, the directory listing or the ledger verdict (#19794).
+    pub(super) fn classify_input(text: &str, owner: bool) -> Classification {
+        static SEEN: Mutex<Entries> = Mutex::new(BTreeMap::new());
+        classify_once(&SEEN, text, owner, references_surface)
+    }
+
+    fn classify_once(
+        seen: &Mutex<Entries>,
+        text: &str,
+        owner: bool,
+        classify: impl FnOnce(&str, bool) -> Classification,
+    ) -> Classification {
+        let key = (owner, Sha256::digest(text.as_bytes()).into());
+        let entry = seen
+            .lock()
+            .map_err(|_| "consumer classification lock poisoned".to_owned())?
+            .entry(key)
+            .or_default()
+            .clone();
+        entry.get_or_init(|| classify(text, owner)).clone()
+    }
+
+    #[test]
+    fn identical_inputs_share_analysis_even_during_parallel_validation() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let entries = Mutex::new(Entries::new());
+        let calls = AtomicUsize::new(0);
+        let text = "pub use crate::dead_code::DeadCode;";
+        let check = || {
+            classify_once(&entries, text, true, |source, owner| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                references_surface(source, owner)
+            })
+        };
+        std::thread::scope(|scope| -> Result<()> {
+            let one = scope.spawn(check);
+            let two = scope.spawn(check);
+            for handle in [one, two] {
+                let result = handle.join().map_err(|_| color_eyre::eyre::eyre!("scan panicked"))?;
+                if result != Ok(true) {
+                    bail!("wrong owning-crate classification: {result:?}");
+                }
+            }
+            Ok(())
+        })?;
+        if check() != Ok(true) || calls.load(Ordering::Relaxed) != 1 {
+            bail!("reclassified identical consumer input");
+        }
+        if classify_once(&entries, text, false, references_surface) != Ok(false) {
+            bail!("owning-crate answer escaped into a different crate");
+        }
+        Ok(())
+    }
+
+    fn empty_inventory() -> Result<(tempfile::TempDir, Ledger)> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        for subdir in CONSUMER_SCAN_ROOTS {
+            fs::create_dir_all(root.join(subdir))?;
+        }
+        let mut ledger = read_ledger(&project_root()?, POLICY_PATH)?;
+        ledger.consumer.clear();
+        ledger.governance_paths.clear();
+        ledger.unparseable_paths.clear();
+        Ok((directory, ledger))
+    }
+
+    fn check_inventory(root: &Path, ledger: &Ledger, expected: &[(&str, &str)]) -> Result<()> {
+        let mut violations = Vec::new();
+        validate_consumers(root, ledger, &mut violations);
+        if violations.len() != expected.len()
+            || !violations.iter().zip(expected).all(|(entry, &(path, reason))| {
+                entry.starts_with("L7: ") && entry.contains(path) && entry.contains(reason)
+            })
+        {
+            bail!("expected {expected:?}, saw {violations:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_rooted_reference_does_not_prove_that_an_exempt_file_parses() -> Result<()> {
+        let (directory, mut ledger) = empty_inventory()?;
+        let root = directory.path();
+        let left = "crates/subject.rs";
+        let right = "xtask/tests/subject.rs";
+        for exempt in [left, right] {
+            // Scan identical bytes on both sides of the exemption, in both
+            // orders. A direct needle matches even in malformed Rust.
+            let invalid = "fn f( {{{ perl_parser::dead_code::DeadCode";
+            let broken = format!("{invalid} // {exempt}");
+            fs::write(root.join(left), &broken)?;
+            fs::write(root.join(right), &broken)?;
+            ledger.unparseable_paths = vec![exempt.to_owned()];
+            let missing = "not in the consumer inventory";
+            check_inventory(root, &ledger, &[(left, missing), (right, missing)])?;
+            fs::write(root.join(exempt), "use perl_parser::dead_code::DeadCode;")?;
+            check_inventory(
+                root,
+                &ledger,
+                &[(left, missing), (right, missing), (exempt, "stale exemption")],
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn warmed_inventory_still_observes_edits_exemptions_and_membership() -> Result<()> {
+        let (directory, mut ledger) = empty_inventory()?;
+        let root = directory.path();
+        let file = "xtask/tests/subject.rs";
+        let path = root.join(file);
+        check_inventory(root, &ledger, &[])?;
+        let use_type = "use perl_parser::prelude::DeadCode;";
+        let other = "use else_parser::prelude::DeadCode;";
+        fs::write(&path, other)?;
+        check_inventory(root, &ledger, &[])?;
+        fs::write(&path, use_type)?;
+        check_inventory(root, &ledger, &[(file, "not in the consumer inventory")])?;
+        fs::write(&path, "fn broken( {")?;
+        check_inventory(root, &ledger, &[(file, "cannot analyse")])?;
+        ledger.unparseable_paths.push(file.to_owned());
+        check_inventory(root, &ledger, &[])?;
+        fs::write(&path, other)?;
+        check_inventory(root, &ledger, &[(file, "stale exemption")])?;
+        ledger.unparseable_paths.clear();
+        check_inventory(root, &ledger, &[])?;
+        fs::write(&path, use_type)?;
+        check_inventory(root, &ledger, &[(file, "not in the consumer inventory")])?;
+        fs::remove_file(&path)?;
+        check_inventory(root, &ledger, &[])
+    }
 
     /// The tracked ledger, projection, module source, baseline and corpus agree
     /// on the current tree. This is the gate: it fails when any of the five

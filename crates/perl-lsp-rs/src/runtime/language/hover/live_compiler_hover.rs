@@ -66,7 +66,12 @@ impl LspServer {
 
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
         {
-            let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
+            // Wait for the first project scan only when there is nothing to show
+            // yet but the bare name. A card built from the open file must not be
+            // held back for it.
+            if legacy_text.as_deref().is_none_or(|text| text.starts_with("**Perl**: ")) {
+                let _ = self.check_index_readiness(IndexReadinessPolicy::WaitBriefly);
+            }
             if self.workspace_index_stale_for_document(&context.uri) {
                 return None;
             }

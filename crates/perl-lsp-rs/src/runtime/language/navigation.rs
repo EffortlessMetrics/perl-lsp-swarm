@@ -270,6 +270,8 @@ use crate::runtime::readiness::IndexReadinessPolicy;
 use crate::runtime::routing::{IndexAccessMode, route_index_access};
 
 mod core_modules;
+#[cfg(feature = "workspace")]
+mod loaded_module;
 // The route recognizer uses only parser facts. Its unit tests do not require
 // the workspace provider. The actual lookup still needs that feature.
 #[cfg(any(test, feature = "workspace"))]
@@ -277,6 +279,8 @@ mod mojolicious_routes;
 mod xs_bootstrap;
 
 use self::core_modules::is_core_perl_module;
+#[cfg(feature = "workspace")]
+use self::loaded_module::LoadedModuleSelector;
 use self::xs_bootstrap::{extract_xs_bootstrap_target, xs_bootstrap_location};
 
 // Ungated with `fqn_component_at_cursor`, which is reached from the rename and
@@ -636,8 +640,9 @@ fn provider_decision_freshness_wire(freshness: ProviderDecisionFreshness) -> &'s
 fn goto_definition_receipt_freshness(
     result_count: usize,
     workspace_index_stale: bool,
+    workspace_index_incomplete: bool,
 ) -> ProviderDecisionFreshness {
-    if result_count == 0 && workspace_index_stale {
+    if result_count == 0 && (workspace_index_stale || workspace_index_incomplete) {
         ProviderDecisionFreshness::Unknown
     } else {
         ProviderDecisionFreshness::Fresh
@@ -1029,11 +1034,32 @@ fn semantic_method_definition_lsp_location(
     lsp_types::Location::try_from(wire).ok()
 }
 
+/// Callable definitions of `symbol_key`, with the copy the caller loads first.
+///
+/// The index's QName lookup erases `SymbolKey.kind`, so each location is
+/// revalidated before a Package/Format/container can escape this tier.
+#[cfg(feature = "workspace")]
+fn callable_definition_locations(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    symbol_key: &crate::workspace_index::SymbolKey,
+    loaded: Option<&LoadedModuleSelector<'_>>,
+) -> Vec<crate::workspace_index::Location> {
+    let mut locations = workspace_index.find_defs(symbol_key);
+    locations.retain(|location| {
+        workspace_location_is_callable(workspace_index, location, &symbol_key.pkg, &symbol_key.name)
+    });
+    match loaded {
+        Some(loaded) => loaded.promote(&symbol_key.pkg, locations),
+        None => locations,
+    }
+}
+
 #[cfg(feature = "workspace")]
 fn find_workspace_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     pkg: &str,
     name: &str,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     let key = crate::workspace_index::SymbolKey {
         pkg: pkg.to_string().into(),
@@ -1042,15 +1068,7 @@ fn find_workspace_definition_location(
         kind: crate::workspace_index::SymKind::Sub,
     };
 
-    workspace_index
-        .find_defs(&key)
-        .into_iter()
-        .find(|location| workspace_location_is_callable(workspace_index, location, pkg, name))
-        .or_else(|| {
-            workspace_index.find_definition(&format!("{pkg}::{name}")).filter(|location| {
-                workspace_location_is_callable(workspace_index, location, pkg, name)
-            })
-        })
+    callable_definition_locations(workspace_index, &key, loaded).into_iter().next()
 }
 
 #[cfg(feature = "workspace")]
@@ -1058,11 +1076,16 @@ fn autoload_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     receiver_pkg: &str,
     include_receiver: bool,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     include_receiver
-        .then(|| find_workspace_definition_location(workspace_index, receiver_pkg, "AUTOLOAD"))
+        .then(|| {
+            find_workspace_definition_location(workspace_index, receiver_pkg, "AUTOLOAD", loaded)
+        })
         .flatten()
-        .or_else(|| inherited_method_definition_location(workspace_index, receiver_pkg, "AUTOLOAD"))
+        .or_else(|| {
+            inherited_method_definition_location(workspace_index, receiver_pkg, "AUTOLOAD", loaded)
+        })
 }
 
 #[cfg(feature = "workspace")]
@@ -1121,11 +1144,38 @@ pub(super) fn workspace_document_text(
     })
 }
 
+/// Parent classes and composed roles that the file at `uri` declares for
+/// `package_name`.
+///
+/// Roles are included so that `with 'Role'` methods resolve alongside
+/// `extends`/`use parent` methods. The caller's breadth-first search handles
+/// diamond and circular inheritance, and only approximates C3 order (#3482).
+#[cfg(feature = "workspace")]
+fn declared_parents_and_roles(
+    workspace_index: &crate::workspace_index::WorkspaceIndex,
+    uri: &str,
+    package_name: &str,
+) -> Vec<String> {
+    let Some(text) = workspace_document_text(workspace_index, uri) else {
+        return Vec::new();
+    };
+    let Ok(ast) = Parser::new(&text).parse() else {
+        return Vec::new();
+    };
+    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
+        .class_models
+        .into_iter()
+        .find(|model| model.name == package_name)
+        .map(|model| model.parents.iter().chain(model.roles.iter()).cloned().collect())
+        .unwrap_or_default()
+}
+
 #[cfg(feature = "workspace")]
 fn inherited_method_definition_location(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     receiver_pkg: &str,
     method_name: &str,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<crate::workspace_index::Location> {
     let mut visited = HashSet::from([receiver_pkg.to_string()]);
     let mut queue = VecDeque::new();
@@ -1136,39 +1186,24 @@ fn inherited_method_definition_location(
             let related_packages = related_package_cache
                 .entry(package_name.to_string())
                 .or_insert_with(|| {
-                    let Some(package_location) = workspace_index.find_definition(package_name)
-                    else {
-                        return Vec::new();
-                    };
-                    let Some(text) =
-                        workspace_document_text(workspace_index, &package_location.uri)
-                    else {
-                        return Vec::new();
-                    };
-
-                    let mut parser = Parser::new(&text);
-                    let Ok(ast) = parser.parse() else {
-                        return Vec::new();
-                    };
-
-                    crate::semantic::SemanticAnalyzer::analyze_with_source(&ast, &text)
-                        .class_models
-                        .into_iter()
-                        .find(|model| model.name == package_name)
-                        .map(|model| {
-                            // Include both parent classes and composed roles in the BFS
-                            // so that `with 'Role'` methods are resolved alongside
-                            // `extends`/`use parent` methods.
-                            // NOTE: BFS visited-set (above) handles diamond and circular inheritance.
-                            // NOTE: C3 MRO ordering is a pre-existing approximation; BFS does not
-                            // honour strict C3 order. Filed as follow-up (see issue #3482).
-                            model
-                                .parents
+                    let package_locations = workspace_index.find_definitions(package_name);
+                    let sources = match loaded {
+                        Some(loaded) => {
+                            let uris: Vec<&str> = package_locations
                                 .iter()
-                                .chain(model.roles.iter())
-                                .cloned()
-                                .collect::<Vec<_>>()
+                                .map(|location| location.uri.as_str())
+                                .collect();
+                            loaded.parent_sources(package_name, &uris)
+                        }
+                        None => vec![0],
+                    };
+                    sources
+                        .into_iter()
+                        .filter_map(|index| package_locations.get(index))
+                        .map(|location| {
+                            declared_parents_and_roles(workspace_index, &location.uri, package_name)
                         })
+                        .find(|related| !related.is_empty())
                         .unwrap_or_default()
                 })
                 .clone();
@@ -1188,7 +1223,7 @@ fn inherited_method_definition_location(
         }
 
         if let Some(location) =
-            find_workspace_definition_location(workspace_index, &package_name, method_name)
+            find_workspace_definition_location(workspace_index, &package_name, method_name, loaded)
         {
             tracing::debug!(
                 receiver_pkg,
@@ -1209,6 +1244,7 @@ fn inherited_method_definition_location(
 fn find_symbol_key_definition_locations(
     workspace_index: &crate::workspace_index::WorkspaceIndex,
     symbol_key: &crate::workspace_index::SymbolKey,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Vec<crate::workspace_index::Location> {
     if symbol_key.kind == crate::workspace_index::SymKind::Pack
         && symbol_key.pkg.starts_with("Plack::Middleware::")
@@ -1221,26 +1257,25 @@ fn find_symbol_key_definition_locations(
     if symbol_key.kind == crate::workspace_index::SymKind::Sub && symbol_key.sigil.is_none() {
         // For subroutines, try workspace definitions (may include multiple across packages),
         // then fall back to inherited method resolution (single location).
-        // The index's QName lookup erases SymbolKey.kind. Restore the Sub
-        // requirement before a Package/Format/container can escape this tier.
-        let direct: Vec<_> = workspace_index
-            .find_defs(symbol_key)
-            .into_iter()
-            .filter(|location| {
-                workspace_location_is_callable(
-                    workspace_index,
-                    location,
-                    &symbol_key.pkg,
-                    &symbol_key.name,
-                )
-            })
-            .collect();
+        let mut direct = callable_definition_locations(workspace_index, symbol_key, None);
+        if let Some(loaded) = loaded {
+            let uris: Vec<&str> = direct.iter().map(|location| location.uri.as_str()).collect();
+            if let Some(index) = loaded.select(&symbol_key.pkg, &uris) {
+                let loaded_uri = direct[index].uri.clone();
+                direct.retain(|location| location.uri == loaded_uri);
+            }
+        }
         if !direct.is_empty() {
             return direct;
         }
-        inherited_method_definition_location(workspace_index, &symbol_key.pkg, &symbol_key.name)
-            .into_iter()
-            .collect()
+        inherited_method_definition_location(
+            workspace_index,
+            &symbol_key.pkg,
+            &symbol_key.name,
+            loaded,
+        )
+        .into_iter()
+        .collect()
     } else {
         workspace_index.find_defs(symbol_key)
     }
@@ -1284,6 +1319,7 @@ fn lookup_workspace_definition(
     doc_uri: Option<&str>,
     require_callable: bool,
     allow_semantic_generated_method_fallback: bool,
+    loaded: Option<&LoadedModuleSelector<'_>>,
 ) -> Option<Value> {
     let coord = coordinator?;
 
@@ -1316,43 +1352,63 @@ fn lookup_workspace_definition(
     // `::`, i.e. the symbol's container is exactly `pkg`, not a subpackage.
     let qualified_exact = format!("{pkg}::{name}");
     let package_prefix = format!("{pkg}::");
-    for symbol in ranked_symbols {
-        if require_callable
-            && (!workspace_symbol_is_callable(workspace_index, &symbol)
-                || !(symbol.qualified_name.as_deref() == Some(qualified_exact.as_str())
-                    || (symbol.name == name && symbol.container_name.as_deref() == Some(pkg))))
-        {
-            continue;
-        }
-        // Check if this symbol matches our package
-        if (symbol.container_name.as_deref() == Some(pkg)
-            || symbol
-                .qualified_name
-                .as_ref()
-                .map(|q| {
+    let mut matches: Vec<_> = ranked_symbols
+        .into_iter()
+        .filter(|symbol| {
+            if require_callable
+                && (!workspace_symbol_is_callable(workspace_index, symbol)
+                    || !(symbol.qualified_name.as_deref() == Some(qualified_exact.as_str())
+                        || (symbol.name == name && symbol.container_name.as_deref() == Some(pkg))))
+            {
+                return false;
+            }
+            // Check if this symbol matches our package
+            symbol.container_name.as_deref() == Some(pkg)
+                || symbol.qualified_name.as_ref().is_some_and(|q| {
                     *q == qualified_exact
                         || q.strip_prefix(package_prefix.as_str())
                             .is_some_and(|rest| !rest.contains("::"))
                 })
-                .unwrap_or(false))
-            && let Some(lsp_location) = crate::workspace_index::lsp_adapter::to_lsp_location(
-                &crate::workspace_index::Location { uri: symbol.uri.clone(), range: symbol.range },
-            )
+        })
+        .collect();
+    // Folder ranking alone cannot tell two copies of a package apart. Among the
+    // definitions of the best-ranked symbol, prefer the one in the file the
+    // caller loads; a differently named neighbour never competes (#19826).
+    if let Some(loaded) = loaded
+        && let Some(best) = matches.first()
+    {
+        let (same_symbol, uris): (Vec<usize>, Vec<&str>) = matches
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| symbol.name == best.name)
+            .map(|(index, symbol)| (index, symbol.uri.as_str()))
+            .unzip();
+        if let Some(index) =
+            loaded.select(pkg, &uris).and_then(|selected| same_symbol.get(selected).copied())
         {
-            return Some(json!([lsp_location]));
+            matches[..=index].rotate_right(1);
         }
+    }
+    if let Some(lsp_location) = matches.into_iter().find_map(|symbol| {
+        crate::workspace_index::lsp_adapter::to_lsp_location(&crate::workspace_index::Location {
+            uri: symbol.uri,
+            range: symbol.range,
+        })
+    }) {
+        return Some(json!([lsp_location]));
     }
 
     // Fallback to original lookup methods for backward compatibility
-    if let Some(def_location) = find_workspace_definition_location(workspace_index, pkg, name)
-        .or_else(|| inherited_method_definition_location(workspace_index, pkg, name))
-        .or_else(|| {
-            if is_universal_method(name) {
-                find_workspace_definition_location(workspace_index, "UNIVERSAL", name)
-            } else {
-                None
-            }
-        })
+    if let Some(def_location) =
+        find_workspace_definition_location(workspace_index, pkg, name, loaded)
+            .or_else(|| inherited_method_definition_location(workspace_index, pkg, name, loaded))
+            .or_else(|| {
+                if is_universal_method(name) {
+                    find_workspace_definition_location(workspace_index, "UNIVERSAL", name, loaded)
+                } else {
+                    None
+                }
+            })
         && let Some(lsp_location) =
             crate::workspace_index::lsp_adapter::to_lsp_location(&def_location)
     {
@@ -1709,6 +1765,7 @@ impl LspServer {
         context: Option<&NavigationDecisionTraceContext>,
         result: Option<&Value>,
         semantic_shadow_receipt: Option<Value>,
+        index_incomplete_reason: Option<&'static str>,
     ) {
         let Some(context) = context else {
             return;
@@ -1721,6 +1778,7 @@ impl LspServer {
         let freshness = provider_decision_freshness_wire(goto_definition_receipt_freshness(
             result_count,
             workspace_index_stale,
+            index_incomplete_reason.is_some(),
         ));
         let (decision, reason, fallback_state) = if result_count == 0 {
             ("fallback", "no_result", "no_result")
@@ -1753,7 +1811,65 @@ impl LspServer {
         {
             receipt_object.insert("semantic_shadow_receipt".to_string(), semantic_shadow_receipt);
         }
+        if let Some(reason) = index_incomplete_reason
+            && let Some(receipt_object) = receipt.as_object_mut()
+        {
+            receipt_object.insert("index_state".to_string(), json!("partial"));
+            receipt_object.insert("index_reason".to_string(), json!(reason));
+        }
         self.record_provider_decision_trace(context.provider, &receipt);
+    }
+
+    /// Record a navigation request that failed, so an explanation asked for
+    /// afterwards describes this request instead of the previous one.
+    fn record_navigation_provider_error_trace(
+        &self,
+        context: Option<&NavigationDecisionTraceContext>,
+        error: &JsonRpcError,
+    ) {
+        let Some(context) = context else {
+            return;
+        };
+        self.record_provider_decision_trace(
+            context.provider,
+            &json!({
+                "provider": context.provider,
+                "provider_action": context.provider_action,
+                "decision": "fallback",
+                "reason": "provider_error",
+                "uri": context.uri,
+                "line": context.line,
+                "character": context.character,
+                "fallback_state": "provider_error",
+                "provider_error": { "code": error.code, "message": error.message },
+                "claim_boundary": "records a failed navigation request; no result was returned"
+            }),
+        );
+    }
+
+    /// Why the workspace index cannot yet support a "nothing found" answer, or
+    /// `None` when it can.
+    ///
+    /// An idle index with no workspace folder is single-file mode: no scan is
+    /// coming, so an empty answer there is not premature.
+    #[cfg(feature = "workspace")]
+    pub(in crate::runtime) fn workspace_index_incomplete_reason(&self) -> Option<&'static str> {
+        use crate::runtime::routing::{IndexAccessMode, route_index_access};
+        use perl_workspace::workspace_index::{IndexPhase, IndexState};
+
+        let coordinator = self.coordinator()?;
+        if self.indexing_in_progress.load(std::sync::atomic::Ordering::Acquire) {
+            return Some("index building");
+        }
+        if matches!(coordinator.state(), IndexState::Building { phase: IndexPhase::Idle, .. })
+            && self.workspace_folders.lock().is_empty()
+        {
+            return None;
+        }
+        match route_index_access(Some(coordinator)) {
+            IndexAccessMode::Partial(reason) => Some(reason),
+            IndexAccessMode::Full(_) | IndexAccessMode::None => None,
+        }
     }
 
     /// Handle textDocument/declaration request
@@ -1917,27 +2033,39 @@ impl LspServer {
         Ok(Some(json!([])))
     }
 
-    /// Emit the core-module goto-definition notice at most once per server
-    /// session. Returns whether *this* call emitted (#16551).
+    /// Emit the core-module goto-definition notice at most once per module
+    /// per server session. Returns whether *this* call queued it for
+    /// the client (#16551).
     ///
-    /// Extracted from [`Self::handle_definition_inner`] so the once-per-session
-    /// contract is enforced in one place. A test that pokes
-    /// `core_module_notice_shown` directly would stay green if the `swap` guard
-    /// were deleted — it would be testing `AtomicBool` semantics rather than
-    /// the once-per-session behavior, which is the hole this extraction closes.
+    /// Dedup is per module through the typed session-warning store,
+    /// fingerprinted on the module name: F12 on `strict` does not silence
+    /// `warnings`, while a repeat on the same module stays silent. A refused
+    /// send returns `false` and rolls the retention back, so the notice can
+    /// retry next time.
     fn emit_core_module_notice_once(&self, module_name: &str) -> bool {
-        if self.core_module_notice_shown.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            return false;
-        }
-        let _ = self.log_message(
-            crate::runtime::window::MessageType::Info,
-            &format!(
-                "'{module_name}' is a Perl core module. \
-                 No source file is available for goto-definition. \
-                 Use hover (K) to view documentation."
+        let mut queued = false;
+        self.session_warning_dedup.emit_once_with(
+            super::super::session_warning_dedup::SessionWarningFamily::CoreModuleNotice,
+            super::super::session_warning_dedup::SessionWarningIdentity::fingerprinted(
+                super::super::session_warning_dedup::SessionWarningCode::CoreModuleGotoDefNotice,
+                super::super::session_warning_dedup::SessionWarningSubjectTag::CoreModuleName,
+                module_name,
             ),
+            || {
+                queued = self
+                    .log_message(
+                        crate::runtime::window::MessageType::Info,
+                        &format!(
+                            "'{module_name}' is a Perl core module. \
+                             No source file is available for goto-definition. \
+                             Use hover (K) to view documentation."
+                        ),
+                    )
+                    .is_ok();
+                queued
+            },
         );
-        true
+        queued
     }
 
     /// Handle textDocument/definition request
@@ -1952,16 +2080,37 @@ impl LspServer {
             "textDocument/definition",
             None,
         )?;
+        // The receipt waits for the first project scan, so that a definition in
+        // another file isn't missed. One settled by the open file needs no wait.
         #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
-        let semantic_shadow_receipt =
-            params.as_ref().and_then(|params| self.definition_semantic_shadow_receipt(params));
+        let semantic_shadow_receipt = params
+            .as_ref()
+            .filter(|params| !self.open_file_settles_definition(params))
+            .and_then(|params| self.definition_semantic_shadow_receipt(params));
         #[cfg(not(all(feature = "workspace", not(target_arch = "wasm32"))))]
         let semantic_shadow_receipt = None;
-        let result = self.handle_definition_inner(params)?;
+        // Sampled on both sides of the search: an index that finishes while the
+        // request runs did not cover all of it, and neither did one that starts
+        // rebuilding midway.
+        #[cfg(feature = "workspace")]
+        let incomplete_before = self.workspace_index_incomplete_reason();
+        let result = match self.handle_definition_inner(params) {
+            Ok(result) => result,
+            Err(error) => {
+                self.record_navigation_provider_error_trace(trace_context.as_ref(), &error);
+                return Err(error);
+            }
+        };
+        #[cfg(feature = "workspace")]
+        let index_incomplete_reason =
+            incomplete_before.or_else(|| self.workspace_index_incomplete_reason());
+        #[cfg(not(feature = "workspace"))]
+        let index_incomplete_reason = None;
         self.record_navigation_provider_decision_trace(
             trace_context.as_ref(),
             result.as_ref(),
             semantic_shadow_receipt,
+            index_incomplete_reason,
         );
         Ok(result)
     }
@@ -1995,7 +2144,8 @@ impl LspServer {
                     }
                     let index = self.coordinator()?.index();
                     let mut version = index.write_version();
-                    let resolve = || find_workspace_definition_location(index, &package, action);
+                    let resolve =
+                        || find_workspace_definition_location(index, &package, action, None);
                     let definition = resolve()?;
                     let location =
                         crate::workspace_index::lsp_adapter::to_lsp_location(&definition)?;
@@ -2293,13 +2443,12 @@ impl LspServer {
                             // (visible in the VSCode Output panel) so users can discover that
                             // hover (K) shows documentation for core modules.
                             //
-                            // Once per session: goto-definition is a per-request action, so an
-                            // unguarded notice repeats every time the user presses F12 on
-                            // `use strict`, filling the Output panel with a line they have
-                            // already read. The fact - "this module has no source" - does not
-                            // change between invocations, so neither does the need to say so
-                            // (#16551). The per-module detail stays in the debug log, which is
-                            // not user-facing, so nothing is actually lost.
+                            // Once per module per session: goto-definition is a
+                            // per-request action, so an unguarded notice repeats every
+                            // time the user presses F12 on `use strict`, filling the
+                            // Output panel with a line they have already read. A
+                            // different core module still gets its own notice, since
+                            // its name is the subject the user jumped on (#16551).
                             self.emit_core_module_notice_once(&module_name);
                             tracing::debug!(
                                 module = %module_name,
@@ -2393,6 +2542,8 @@ impl LspServer {
                 let _analyze_span =
                     crate::runtime::timing::ScopedSpan::start("provider.navigation.analyze", uri);
                 let offset = self.pos16_to_offset(doc, line, character);
+                #[cfg(feature = "workspace")]
+                let loaded_module = LoadedModuleSelector::new(self, uri, &doc.text, offset);
                 // Use the current parse generation to identify inert quoted
                 // text. Explicit quoted targets (module paths and framework
                 // references) have already had their own routing above.
@@ -2497,12 +2648,14 @@ impl LspServer {
                                             coordinator.index(),
                                             current_package,
                                             method_match.as_str(),
+                                            Some(&loaded_module),
                                         )
                                         .or_else(|| {
                                             autoload_definition_location(
                                                 coordinator.index(),
                                                 current_package,
                                                 false,
+                                                Some(&loaded_module),
                                             )
                                         })
                                     && let Some(lsp_location) =
@@ -2588,6 +2741,7 @@ impl LspServer {
                                         Some(uri),
                                         qualified_role == QualifiedOccurrenceRole::Call,
                                         qualified_role == QualifiedOccurrenceRole::Call,
+                                        Some(&loaded_module),
                                     )
                                     && workspace_index_is_fresh()
                                 {
@@ -2652,6 +2806,7 @@ impl LspServer {
                                 Some(uri),
                                 true,
                                 true,
+                                Some(&loaded_module),
                             ) && workspace_index_is_fresh()
                             {
                                 return Ok(Some(result));
@@ -2664,6 +2819,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     true,
+                                    Some(&loaded_module),
                                 )
                                 && workspace_index_is_fresh()
                             {
@@ -2676,6 +2832,7 @@ impl LspServer {
                                         coordinator.index(),
                                         package_name,
                                         true,
+                                        Some(&loaded_module),
                                     )
                                     && let Some(lsp_location) =
                                         crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -2717,6 +2874,7 @@ impl LspServer {
                                         Some(uri),
                                         true,
                                         true,
+                                        Some(&loaded_module),
                                     ) && workspace_index_is_fresh()
                                     {
                                         return Ok(Some(result));
@@ -2729,6 +2887,7 @@ impl LspServer {
                                             Some(uri),
                                             true,
                                             true,
+                                            Some(&loaded_module),
                                         )
                                         && workspace_index_is_fresh()
                                     {
@@ -2741,6 +2900,7 @@ impl LspServer {
                                                 coordinator.index(),
                                                 current_package,
                                                 true,
+                                                Some(&loaded_module),
                                             )
                                             && let Some(lsp_location) =
                                                 crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -2761,6 +2921,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     true,
+                                    Some(&loaded_module),
                                 )
                                 && workspace_index_is_fresh()
                             {
@@ -2860,14 +3021,26 @@ impl LspServer {
                                     current_package,
                                     import_source.as_deref(),
                                 );
-                                if let Some(lsp_location) = self.live_exact_definition_location(
-                                    uri,
-                                    &semantic_symbol,
-                                    offset,
-                                    workspace_symbol_key.kind
-                                        == crate::workspace_index::SymKind::Sub
-                                        && workspace_symbol_key.sigil.is_none(),
-                                ) {
+                                // The fact query matches by name with no scope, so
+                                // for an unqualified variable a single candidate is
+                                // only the one `my $x` the facts recorded, not the
+                                // binding in scope: signature parameters and
+                                // `my (...)` lists are absent from it, and their
+                                // uses would jump to another sub's `my $x`. The
+                                // scope-aware declaration provider below answers
+                                // those.
+                                let unqualified_variable = workspace_symbol_key.sigil.is_some()
+                                    && !symbol_key.name.contains("::");
+                                if !unqualified_variable
+                                    && let Some(lsp_location) = self.live_exact_definition_location(
+                                        uri,
+                                        &semantic_symbol,
+                                        offset,
+                                        workspace_symbol_key.kind
+                                            == crate::workspace_index::SymKind::Sub
+                                            && workspace_symbol_key.sigil.is_none(),
+                                    )
+                                {
                                     return Ok(Some(json!([lsp_location])));
                                 }
                             } else if let Some(argument_key) =
@@ -2894,6 +3067,7 @@ impl LspServer {
                                     Some(uri),
                                     true,
                                     false,
+                                    Some(&loaded_module),
                                 ) && workspace_index_is_fresh()
                                 {
                                     return Ok(Some(result));
@@ -2984,6 +3158,7 @@ impl LspServer {
                             let def_locations = find_symbol_key_definition_locations(
                                 workspace_index,
                                 &workspace_symbol_key,
+                                Some(&loaded_module),
                             );
                             if !def_locations.is_empty() {
                                 tracing::debug!(count = def_locations.len(), "found definition(s)");
@@ -3010,6 +3185,7 @@ impl LspServer {
                                     workspace_index,
                                     &import_source,
                                     &workspace_symbol_key.name,
+                                    Some(&loaded_module),
                                 )
                                 && let Some(lsp_location) =
                                     crate::workspace_index::lsp_adapter::to_lsp_location(
@@ -3409,6 +3585,99 @@ impl LspServer {
                 }
             })))
         }
+    }
+
+    /// Whether a scan is running and the open file already has the definition.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn open_file_settles_definition(&self, params: &Value) -> bool {
+        self.index_wait_pending()
+            && !self.cursor_names_another_package(Some(params))
+            && self.handle_definition_inner(Some(params.clone())).is_ok_and(|result| {
+                self.definition_is_settled_by_open_file(Some(params), result.as_ref())
+            })
+    }
+
+    /// Whether a definition answer comes from the open file and can't change once
+    /// the project scan is done.
+    ///
+    /// Two kinds of answer can still change. One that spans the cursor is the
+    /// surrounding sub or package, the last resort when nothing better is known.
+    /// One in another package of the file only shares the name: the sub meant may
+    /// be imported or inherited from a file the scan hasn't reached.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn definition_is_settled_by_open_file(
+        &self,
+        params: Option<&Value>,
+        result: Option<&Value>,
+    ) -> bool {
+        let (Some((uri, (line, character))), Some(locations)) = (
+            params.and_then(|params| Some((req_uri(params).ok()?, req_position(params).ok()?))),
+            result.and_then(Value::as_array),
+        ) else {
+            return false;
+        };
+        let documents = self.documents_guard();
+        let Some(doc) = self.get_document(&documents, uri) else {
+            return false;
+        };
+        let Some(parsed) = doc.current_parsed() else {
+            return false;
+        };
+        let Some(ast) = parsed.ast() else {
+            return false;
+        };
+        let cursor = self.pos16_to_offset(doc, line, character);
+        let package = crate::declaration::current_package_at(ast, cursor);
+        let offset_of = |location: &Value, end: &str| {
+            let position = location.pointer(end)?;
+            let line = u32::try_from(position.get("line")?.as_u64()?).ok()?;
+            let character = u32::try_from(position.get("character")?.as_u64()?).ok()?;
+            Some(self.pos16_to_offset(doc, line, character))
+        };
+        !locations.is_empty()
+            && locations.iter().all(|location| {
+                let (Some(start), Some(end)) =
+                    (offset_of(location, "/range/start"), offset_of(location, "/range/end"))
+                else {
+                    return false;
+                };
+                // A cursor on the declared name itself is inside its answer too.
+                let is_a_name = doc.text.get(start..end).is_some_and(|text| {
+                    !text.contains(|c: char| c.is_whitespace() || matches!(c, '{' | '(' | ';'))
+                });
+                location.get("uri").and_then(Value::as_str) == Some(uri)
+                    && (is_a_name || !(start..=end).contains(&cursor))
+                    && crate::declaration::current_package_at(ast, start) == package
+            })
+    }
+
+    /// Whether the name under the cursor may belong to another package: a
+    /// qualified name, or a method called on anything but `$self`. The open file
+    /// may have a sub of the same name that isn't the one meant.
+    #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
+    fn cursor_names_another_package(&self, params: Option<&Value>) -> bool {
+        let Some((uri, (line, character))) =
+            params.and_then(|params| Some((req_uri(params).ok()?, req_position(params).ok()?)))
+        else {
+            return false;
+        };
+        let documents = self.documents_guard();
+        let Some(doc) = self.get_document(&documents, uri) else {
+            return false;
+        };
+        let offset = self.pos16_to_offset(doc, line, character);
+        let Some((before, after)) = doc.text.split_at_checked(offset) else {
+            return false;
+        };
+        let in_name = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+        let receiver = before.trim_end_matches(in_name);
+        let name_end = after.find(|c| !in_name(c)).unwrap_or(after.len());
+        before[receiver.len()..].contains("::")
+            || after[..name_end].contains("::")
+            || receiver
+                .trim_end()
+                .strip_suffix("->")
+                .is_some_and(|receiver| !receiver.trim_end().ends_with("$self"))
     }
 
     #[cfg(all(feature = "workspace", not(target_arch = "wasm32")))]
@@ -4036,12 +4305,12 @@ mod tests {
             };
             assert!(!index.find_defs(&key).is_empty(), "{case}: erased-kind lookup premise");
             assert_eq!(
-                find_workspace_definition_location(&index, "Caller", "PI").is_some(),
+                find_workspace_definition_location(&index, "Caller", "PI", None).is_some(),
                 callable,
                 "{case}"
             );
             assert_eq!(
-                !find_symbol_key_definition_locations(&index, &key).is_empty(),
+                !find_symbol_key_definition_locations(&index, &key, None).is_empty(),
                 callable,
                 "{case}"
             );
@@ -4271,6 +4540,7 @@ mod tests {
             server.index_coordinator.as_ref().ok_or("parent coordinator")?.index(),
             "Caller",
             "override",
+            None,
         )
         .and_then(|location| crate::workspace_index::lsp_adapter::to_lsp_location(&location))
         .ok_or("workspace-index Base ancestor target")?;
@@ -4798,10 +5068,18 @@ mod tests {
                     "premise: QName lookup erases Sub kind"
                 );
                 assert!(
-                    find_workspace_definition_location(coordinator.index(), "Other", "compute_0")
-                        .is_none()
+                    find_workspace_definition_location(
+                        coordinator.index(),
+                        "Other",
+                        "compute_0",
+                        None
+                    )
+                    .is_none()
                 );
-                assert!(find_symbol_key_definition_locations(coordinator.index(), &key).is_empty());
+                assert!(
+                    find_symbol_key_definition_locations(coordinator.index(), &key, None)
+                        .is_empty()
+                );
                 assert!(
                     lookup_workspace_definition(
                         Some(coordinator),
@@ -4810,6 +5088,7 @@ mod tests {
                         Some(&caller_uri),
                         true,
                         true,
+                        None
                     )
                     .is_none()
                 );
@@ -5204,24 +5483,34 @@ mod tests {
     #[test]
     fn goto_definition_receipt_freshness_is_derived_from_result_and_index_staleness() {
         assert_eq!(
-            goto_definition_receipt_freshness(1, false),
+            goto_definition_receipt_freshness(1, false, false),
             ProviderDecisionFreshness::Fresh,
             "a location from live or freshness-gated facts is current"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(1, true),
+            goto_definition_receipt_freshness(1, true, false),
             ProviderDecisionFreshness::Fresh,
             "a location under a stale index still came from live document facts"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(0, false),
+            goto_definition_receipt_freshness(0, false, false),
             ProviderDecisionFreshness::Fresh,
             "an empty answer over current sources is a trustworthy negative"
         );
         assert_eq!(
-            goto_definition_receipt_freshness(0, true),
+            goto_definition_receipt_freshness(0, true, false),
             ProviderDecisionFreshness::Unknown,
             "an empty answer over a stale index must not claim freshness"
+        );
+        assert_eq!(
+            goto_definition_receipt_freshness(0, false, true),
+            ProviderDecisionFreshness::Unknown,
+            "an empty answer over an unfinished index must not claim freshness"
+        );
+        assert_eq!(
+            goto_definition_receipt_freshness(1, false, true),
+            ProviderDecisionFreshness::Fresh,
+            "a location found before the index finished still came from current facts"
         );
     }
 
@@ -5229,21 +5518,21 @@ mod tests {
     #[test]
     fn goto_definition_receipt_freshness_is_not_a_constant() {
         assert_ne!(
-            goto_definition_receipt_freshness(0, true),
-            goto_definition_receipt_freshness(0, false),
+            goto_definition_receipt_freshness(0, true, false),
+            goto_definition_receipt_freshness(0, false, false),
             "empty-answer freshness must vary with workspace-index staleness"
         );
         assert_ne!(
-            goto_definition_receipt_freshness(1, true),
-            goto_definition_receipt_freshness(0, true),
+            goto_definition_receipt_freshness(1, true, false),
+            goto_definition_receipt_freshness(0, true, false),
             "freshness must vary by whether a location was returned under one stale index"
         );
         assert_eq!(
-            provider_decision_freshness_wire(goto_definition_receipt_freshness(1, true)),
+            provider_decision_freshness_wire(goto_definition_receipt_freshness(1, true, false)),
             "fresh"
         );
         assert_eq!(
-            provider_decision_freshness_wire(goto_definition_receipt_freshness(0, true)),
+            provider_decision_freshness_wire(goto_definition_receipt_freshness(0, true, false)),
             "unknown"
         );
     }
@@ -5314,10 +5603,10 @@ mod tests {
         );
 
         let emitted = [
-            goto_definition_receipt_freshness(0, false),
-            goto_definition_receipt_freshness(0, true),
-            goto_definition_receipt_freshness(1, false),
-            goto_definition_receipt_freshness(1, true),
+            goto_definition_receipt_freshness(0, false, false),
+            goto_definition_receipt_freshness(0, true, false),
+            goto_definition_receipt_freshness(1, false, false),
+            goto_definition_receipt_freshness(1, true, false),
             type_definition_receipt_freshness("parser_syntax"),
             type_definition_receipt_freshness("dynamic_boundary"),
             type_definition_receipt_freshness("fallback"),
@@ -6023,36 +6312,151 @@ mod tests {
     }
 
     /// The core-module goto-definition notice must reach the output channel
-    /// once per server session, not once per F12 (#16551).
+    /// once per module per server session, not once per F12 (#16551).
     ///
     /// `window/logMessage` is a per-request action path, so an unguarded notice
     /// repeats on every jump to `use strict` and trains the user to ignore the
-    /// channel that carries it.
+    /// channel that carries it. A different core module is a different subject
+    /// and must still get its own notice.
     ///
     /// Drives [`LspServer::emit_core_module_notice_once`] — the unit that
-    /// actually enforces the guard — rather than the flag behind it, so deleting
+    /// actually enforces the guard — rather than the store behind it, so deleting
     /// the guard fails this test.
     #[test]
-    fn the_core_module_notice_is_emitted_once_per_server_session() {
+    fn the_core_module_notice_is_emitted_once_per_module() {
         let first = crate::runtime::LspServer::new();
         assert!(
             first.emit_core_module_notice_once("strict"),
-            "the first notice in a session must be emitted"
+            "the first notice for a module must be emitted"
         );
         assert!(
             !first.emit_core_module_notice_once("strict"),
             "a second F12 on the same module must stay silent, not repeat the notice"
         );
         assert!(
-            !first.emit_core_module_notice_once("warnings"),
-            "the guard is per session, not per module: a different core module is also silent"
+            first.emit_core_module_notice_once("warnings"),
+            "the guard is per module, not per session: a different core module must emit"
         );
+        assert!(!first.emit_core_module_notice_once("warnings"));
 
         let second = crate::runtime::LspServer::new();
         assert!(
             second.emit_core_module_notice_once("strict"),
             "the guard is instance-level: a second server session must still emit"
         );
+    }
+
+    // Wire-level falsifiers: drive real `textDocument/definition` requests
+    // through captured output and count `window/logMessage` notices.
+
+    struct CoreModuleCaptureWriter(std::sync::Arc<parking_lot::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CoreModuleCaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn core_module_server_and_notices()
+    -> (crate::runtime::LspServer, std::sync::Arc<parking_lot::Mutex<Vec<u8>>>) {
+        let bytes = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let server =
+            crate::runtime::LspServer::with_output(std::sync::Arc::new(parking_lot::Mutex::new(
+                Box::new(CoreModuleCaptureWriter(std::sync::Arc::clone(&bytes)))
+                    as Box<dyn std::io::Write + Send>,
+            )));
+        (server, bytes)
+    }
+
+    /// A notice refused by the outbound channel is neither reported as sent
+    /// nor retained, so the next request can still emit it.
+    #[test]
+    fn core_module_notice_refused_by_the_channel_is_not_retained() {
+        let server = crate::runtime::LspServer::new();
+        server.outbound.close_admission();
+        assert!(!server.emit_core_module_notice_once("strict"), "a refused send is not a notice");
+        assert_eq!(
+            server.session_warning_dedup_snapshot().core_module_notice.entries,
+            0,
+            "a refused send must not silence the next attempt"
+        );
+    }
+
+    fn core_module_log_messages(
+        bytes: &std::sync::Arc<parking_lot::Mutex<Vec<u8>>>,
+    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        let raw = bytes.lock().clone();
+        let mut framer = perl_lsp_rs_core::transport::framing::ContentLengthFramer::new();
+        framer.push(&raw);
+        let mut texts = Vec::new();
+        while let Some(body) = framer.try_next()? {
+            let message: Value = serde_json::from_slice(&body)?;
+            if message.get("method").and_then(Value::as_str) == Some("window/logMessage")
+                && let Some(text) = message.pointer("/params/message").and_then(Value::as_str)
+                && text.contains("is a Perl core module")
+            {
+                texts.push(text.to_string());
+            }
+        }
+        Ok(texts)
+    }
+
+    fn goto_core_module(
+        server: &crate::runtime::LspServer,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let result = server.handle_definition(Some(json!({
+            "textDocument": {"uri": uri},
+            "position": {"line": line, "character": character}
+        })))?;
+        assert!(
+            result.as_ref().is_some_and(|v| v.is_null() || v.as_array().is_some_and(Vec::is_empty)),
+            "goto-def on a core module must return empty, got: {result:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn core_module_goto_def_notice_emits_once_across_two_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (server, bytes) = core_module_server_and_notices();
+        let uri = "file:///core-module-once.pl";
+        server.test_apply_did_open(uri, "use strict;\nuse warnings;\n1;\n", 1)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        drop(server);
+        let texts = core_module_log_messages(&bytes)?;
+        assert_eq!(texts.len(), 1, "two F12 on strict must emit one notice: {texts:?}");
+        assert!(texts[0].contains("'strict'"), "{texts:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn core_module_notice_is_per_module_not_session_wide() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (server, bytes) = core_module_server_and_notices();
+        let uri = "file:///core-module-per-module.pl";
+        server.test_apply_did_open(uri, "use strict;\nuse warnings;\n1;\n", 1)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        goto_core_module(&server, uri, 0, 5)?;
+        goto_core_module(&server, uri, 1, 5)?;
+        goto_core_module(&server, uri, 1, 5)?;
+        drop(server);
+        let texts = core_module_log_messages(&bytes)?;
+        assert_eq!(
+            texts.len(),
+            2,
+            "strict x2 + warnings x2 must emit exactly 2 notices: {texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("'strict'")), "{texts:?}");
+        assert!(texts.iter().any(|t| t.contains("'warnings'")), "{texts:?}");
+        Ok(())
     }
 
     /// #17158: goto-definition with the cursor on a hash-key word inside a

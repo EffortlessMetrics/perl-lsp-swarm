@@ -228,11 +228,9 @@ fn pr_smoke_publishes_failing_gate_names_through_the_reporter() -> Result<()> {
     // Extraction only buys proof while the self-tests actually run, and they
     // run on a path filter naming both halves.
     let self_tests = fs::read_to_string(root.join(".github/workflows/ci-gate-self-tests.yml"))?;
-    for required in [
-        "scripts/ci/summarize_pr_fast_gates.py",
-        "scripts/ci/test_summarize_pr_fast_gates.py",
-        "python3 -m unittest scripts.ci.test_summarize_pr_fast_gates",
-    ] {
+    for required in
+        ["  workflow_dispatch: {}", "python3 -m unittest scripts.ci.test_summarize_pr_fast_gates"]
+    {
         ensure!(
             self_tests.contains(required),
             "the gate self-test workflow must carry `{required}`"
@@ -464,8 +462,8 @@ fn coverage_workflow_is_manual_or_nightly_only_and_requires_receipts() {
     );
 
     assert!(
-        workflow.contains("types: [opened, synchronize, reopened, ready_for_review, labeled]"),
-        "ci-nightly may still host other label-gated jobs"
+        !workflow.contains("\n  pull_request:") && !workflow.contains("\n  merge_group:"),
+        "nightly campaigns must never react to PRs or groups"
     );
     assert!(
         coverage_job.contains("name: Codecov / Patch 95"),
@@ -984,10 +982,8 @@ fn coverage_workflow_is_manual_or_nightly_only_and_requires_receipts() {
             && !coverage_job.contains("github.event_name == 'push'")
             && !coverage_job.contains("ci:coverage")
             && !coverage_job.contains("github.event_name == 'merge_group'")
-            // The shared workflow keeps a top-level `pull_request:` trigger for
-            // its label-gated sibling jobs; only the coverage job is restricted.
-            && workflow.contains("\n  pull_request:"),
-        "patch coverage must be advisory: only the coverage job is schedule/workflow_dispatch-only"
+            && !workflow.contains("\n  pull_request:"),
+        "patch coverage must be advisory on scheduled or manual requests only"
     );
     let route_step =
         must_some(coverage_job.find("- name: Emit changed-file coverage route summary"));
@@ -1414,9 +1410,9 @@ fn docs_describe_transitional_blocking_contract() {
         must(fs::read_to_string(root.join("docs/project/status/coverage_and_ripr_enforcement.md")));
 
     assert!(
-        ripr_doc.contains("blocks PRs that introduce")
-            && ripr_doc.contains("not require repo-wide RIPR+ total zero"),
-        "RIPR docs must distinguish new-gap blocking from final total-zero enforcement"
+        ripr_doc.contains("reduces pre-merge detection")
+            && ripr_doc.contains("RIPR+ total zero remains a burn-down target"),
+        "RIPR docs must disclose deferred detection and the total-zero target"
     );
     assert!(
         coverage_doc.contains("Patch coverage is an advisory coverage signal")
@@ -1453,34 +1449,28 @@ fn docs_describe_transitional_blocking_contract() {
 }
 
 #[test]
-fn conventional_required_checks_record_live_proof_floor() {
+fn conventional_required_checks_record_native_proof_floor() -> Result<()> {
     let root = repo_root();
-    let policy = must(fs::read_to_string(root.join(".ci/policies/required-checks.toml")));
-    let merge_ready_doc = must(fs::read_to_string(root.join("docs/ci/merge-ready-protocol.md")));
+    let policy = fs::read_to_string(root.join(".ci/policies/required-checks.toml"))?;
+    let merge_ready_doc = fs::read_to_string(root.join("docs/ci/merge-ready-protocol.md"))?;
     let status_doc =
-        must(fs::read_to_string(root.join("docs/project/status/coverage_and_ripr_enforcement.md")));
-    let parsed: toml::Value = must(toml::from_str(&policy));
-
-    for required in ["Perl LSP Rust Small Result", "ripr+ New Gap Gate"] {
-        assert!(
-            policy_required_check(&parsed, required),
-            "required-check policy must mark `{required}` as required under GitHub enforcement"
-        );
-        assert!(
-            merge_ready_doc.contains(required) && status_doc.contains(required),
-            "docs must name live required proof context `{required}`"
-        );
+        fs::read_to_string(root.join("docs/project/status/coverage_and_ripr_enforcement.md"))?;
+    let parsed: toml::Value = toml::from_str(&policy)?;
+    let required = "Perl LSP CI Result";
+    ensure!(policy_required_check(&parsed, required), "missing native required producer");
+    for retired in ["Perl LSP Rust Small Result", "ripr+ New Gap Gate"] {
+        ensure!(!policy_required_check(&parsed, retired), "{retired} became required");
     }
     for advisory in ["Codecov / Patch 95", "codecov/patch"] {
-        assert!(
-            !policy_required_check(&parsed, advisory),
-            "required-check policy must not mark advisory coverage context `{advisory}` as required"
-        );
-        assert!(
-            merge_ready_doc.contains(advisory) && status_doc.contains(advisory),
-            "docs must name advisory coverage context `{advisory}`"
-        );
+        ensure!(!policy_required_check(&parsed, advisory), "{advisory} became required");
+        for doc in [&merge_ready_doc, &status_doc] {
+            ensure!(
+                doc.contains(required) && doc.contains(advisory),
+                "missing {required} or {advisory} in documentation"
+            );
+        }
     }
+    Ok(())
 }
 
 #[test]

@@ -1,8 +1,7 @@
 name: Merge Queue Title Check
 
 on:
-  # #18255: one read-only validate-title producer for the merge-group ref.
-  merge_group: {}
+  workflow_call: {}
 
 permissions:
   checks: read

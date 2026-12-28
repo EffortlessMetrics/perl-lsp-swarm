@@ -37,6 +37,12 @@ const BASE_MAX_PARSE_TIME: Duration = Duration::from_mins(1);
 fn max_parse_time() -> Duration {
     let mut seconds = BASE_MAX_PARSE_TIME.as_secs();
 
+    // The merge queue exports opt-level 0, where parsing the 1M-line file takes
+    // 39 seconds on an idle 4-core machine and 65 on a busy one.
+    if std::env::var("CARGO_PROFILE_TEST_OPT_LEVEL").is_ok_and(|level| level == "0") {
+        seconds *= 3;
+    }
+
     if std::env::var_os("CI").is_some() {
         seconds += 15;
     }
