@@ -23,8 +23,8 @@ use clap::ValueEnum;
 use color_eyre::eyre::{Result, bail};
 
 use perl_release_readiness::{
-    EvidencePaths, EvidenceRef, ExternalResult, KwaliteeOptions, KwaliteeProfile, KwaliteeReceipt,
-    evaluate, explain as explain_indicator, indicator_ids,
+    EvidencePaths, EvidenceRef, ExternalResult, IndicatorStatus, KwaliteeOptions, KwaliteeProfile,
+    KwaliteeReceipt, evaluate, explain as explain_indicator, indicator_ids,
 };
 
 use crate::tasks::{release_artifact_check, update_status};
@@ -103,6 +103,7 @@ pub fn report(
     dist: Option<PathBuf>,
     json: PathBuf,
     markdown: PathBuf,
+    summary: Option<PathBuf>,
     repo_root: Option<PathBuf>,
 ) -> Result<()> {
     let (root, live) = resolve_root(repo_root)?;
@@ -120,6 +121,9 @@ pub fn report(
         ),
     )?;
     write_file(&markdown, &receipt.to_markdown())?;
+    if let Some(path) = summary {
+        write_summary(&path, &json, &markdown, &status_summary(&receipt, live)?)?;
+    }
 
     println!(
         "Perl Kwalitee report written: {} / {} — {} (score {}/100)",
@@ -128,6 +132,69 @@ pub fn report(
         receipt.verdict.label(),
         receipt.score
     );
+    Ok(())
+}
+
+/// Project the actual mandatory results without changing the frozen v1 report.
+fn status_summary(receipt: &KwaliteeReceipt, live: bool) -> Result<String> {
+    use std::fmt::Write;
+
+    let status = |id: &str| {
+        let mut rows = receipt.indicators.iter().filter(|row| row.id == id);
+        match (rows.next(), rows.next()) {
+            (Some(row), None) if row.mandatory => Ok(row.status),
+            _ => bail!("expected one mandatory indicator for `{id}`"),
+        }
+    };
+    let docs = status("docs.status_current")?;
+    let mut view = format!(
+        "## Generated status documentation\n\n`docs.status_current` **{}** (full report **{}**)\n\n",
+        docs.as_str(),
+        receipt.verdict.label()
+    );
+    if docs == IndicatorStatus::Fail {
+        view.push_str(
+            "Inspect the `cargo xtask update-status --check` evidence for stale files or a tooling error.\n\n",
+        );
+    } else if !live {
+        view.push_str("The live documentation check is skipped with `--repo-root`.\n\n");
+    }
+    view.push_str("### Historical crate checks\n\n");
+    for id in
+        ["manifest.workspace_member_declared", "manifest.publish_policy_clean", "license.declared"]
+    {
+        writeln!(view, "- `{id}` **{}**", status(id)?.as_str())?;
+    }
+    if live {
+        view.push_str(
+            "\nThe old crate directory must stay vacant in this workspace. Ignore the legacy \
+             instruction to add it as a workspace member.\n",
+        );
+    }
+    view.push('\n');
+    Ok(view)
+}
+
+/// Both v1 outputs have already been written. Never truncate either through an alias.
+fn write_summary(path: &Path, json: &Path, markdown: &Path, contents: &str) -> Result<()> {
+    use std::io::Write;
+
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    // Resolve aliases such as new/../report.json after creating the parent.
+    std::fs::create_dir_all(dir)?;
+    if path.try_exists()? {
+        let target = path.canonicalize()?;
+        if !path.symlink_metadata()?.is_file()
+            || target == json.canonicalize()?
+            || target == markdown.canonicalize()?
+        {
+            bail!("--summary must be a regular file separate from --json and --markdown");
+        }
+    }
+    // Replace a pre-existing hard link instead of writing through it.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(contents.as_bytes())?;
+    file.persist(path)?;
     Ok(())
 }
 
@@ -401,6 +468,53 @@ mod tests {
         assert_eq!(PerlKwaliteeProfile::Pr.to_lib(), KwaliteeProfile::Pr);
         assert_eq!(PerlKwaliteeProfile::Release.to_lib(), KwaliteeProfile::Release);
         assert_eq!(PerlKwaliteeProfile::Nightly.to_lib(), KwaliteeProfile::Nightly);
+    }
+
+    #[test]
+    fn docs_status_is_independent_of_a_failed_historical_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("Cargo.toml"), "[workspace]\nmembers = []\n")?;
+        let mut options = KwaliteeOptions::new(dir.path(), KwaliteeProfile::Nightly);
+        for (result, expected) in [
+            (Ok(()), "pass"),
+            (Err("2 file(s) out of date"), "fail"),
+            (Err("could not start cargo"), "fail"),
+        ] {
+            options.external_results.insert(
+                "docs.status_current".into(),
+                ExternalResult::from_gate(result, vec![], "inspect check"),
+            );
+            let receipt = evaluate(&options);
+            assert!(receipt.verdict.is_failure());
+            assert!(!receipt.mandatory_passed);
+            let view = status_summary(&receipt, true)?;
+            assert!(view.contains(&format!("`docs.status_current` **{expected}**")));
+            assert!(view.contains("`manifest.workspace_member_declared` **fail**"));
+            assert!(view.contains("`manifest.publish_policy_clean` **unverified**"));
+            assert!(view.contains("`license.declared` **unverified**"));
+            assert!(view.contains("must stay vacant"));
+            assert_eq!(view.contains("tooling error"), result.is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn summary_requires_a_unique_mandatory_docs_result() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut receipt = evaluate(&KwaliteeOptions::new(dir.path(), KwaliteeProfile::Nightly));
+        let Some(index) = receipt.indicators.iter().position(|i| i.id == "docs.status_current")
+        else {
+            bail!("missing docs status");
+        };
+        let mut docs = receipt.indicators.remove(index);
+        assert!(status_summary(&receipt, true).is_err());
+        docs.mandatory = false;
+        receipt.indicators.push(docs.clone());
+        assert!(status_summary(&receipt, true).is_err());
+        docs.mandatory = true;
+        receipt.indicators.push(docs);
+        assert!(status_summary(&receipt, true).is_err());
+        Ok(())
     }
 
     #[test]
