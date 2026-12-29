@@ -4454,6 +4454,9 @@ enum PerlKwaliteeCommand {
         /// Markdown receipt output path.
         #[arg(long)]
         markdown: Option<PathBuf>,
+        /// Separate Markdown summary of the documentation and historical crate checks.
+        #[arg(long)]
+        summary: Option<PathBuf>,
         /// Evaluate this distribution tree instead of the live workspace
         /// (see `check --repo-root`).
         #[arg(long)]
@@ -7097,7 +7100,7 @@ fn run_cli(cli: Cli) -> Result<()> {
             PerlKwaliteeCommand::Check { profile, dist, strict, repo_root } => {
                 perl_kwalitee::check(profile, dist, strict, repo_root)
             }
-            PerlKwaliteeCommand::Report { profile, dist, json, markdown, repo_root } => {
+            PerlKwaliteeCommand::Report { profile, dist, json, markdown, summary, repo_root } => {
                 // Default receipt paths anchor to the tree being evaluated:
                 // the override root when given, else the live workspace root.
                 let anchor = match &repo_root {
@@ -7107,7 +7110,7 @@ fn run_cli(cli: Cli) -> Result<()> {
                 let json = json.unwrap_or_else(|| perl_kwalitee::default_json_path(&anchor));
                 let markdown =
                     markdown.unwrap_or_else(|| perl_kwalitee::default_markdown_path(&anchor));
-                perl_kwalitee::report(profile, dist, json, markdown, repo_root)
+                perl_kwalitee::report(profile, dist, json, markdown, summary, repo_root)
             }
             PerlKwaliteeCommand::Explain { indicator } => perl_kwalitee::explain(&indicator),
         },

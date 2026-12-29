@@ -461,6 +461,118 @@ fn required_parity_wiring_rejects_missing_or_advisory_controls() {
     );
 }
 
+const NIGHTLY_COMMAND: &str = "perl-kwalitee";
+
+#[test]
+fn nightly_job_shows_docs_before_the_full_report() -> color_eyre::Result<()> {
+    let workflow: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(include_str!("../../.github/workflows/ci-nightly.yml"))?;
+    let job = &workflow["jobs"][NIGHTLY_COMMAND];
+    assert_eq!(job["continue-on-error"], true);
+    let step = job["steps"]
+        .as_sequence()
+        .expect("nightly steps")
+        .iter()
+        .find(|s| s["run"].as_str().is_some_and(|run| run.contains("report --profile nightly")))
+        .expect("nightly report");
+    assert_eq!(step["if"], "always()");
+    let script = step["run"].as_str().expect("nightly command").replace("\\\n", " ");
+    let mut lines = script.lines().map(str::trim);
+    let args: Vec<_> = lines.next().expect("report command").split_whitespace().collect();
+    let summary = "target/receipts/kwalitee/docs-status.md";
+    let json = format!("target/receipts/kwalitee/{NIGHTLY_COMMAND}.json");
+    let full = format!("target/receipts/kwalitee/{NIGHTLY_COMMAND}.md");
+    // --repo-root would skip the live docs check while still writing both files.
+    assert_eq!(
+        args,
+        [
+            "cargo",
+            "xtask",
+            NIGHTLY_COMMAND,
+            "report",
+            "--profile",
+            "nightly",
+            "--json",
+            json.as_str(),
+            "--summary",
+            summary,
+            "--markdown",
+            full.as_str(),
+        ]
+    );
+    for file in [summary, full.as_str()] {
+        assert_eq!(
+            lines.next().expect("append"),
+            format!(r#"cat {file} >> "$GITHUB_STEP_SUMMARY""#)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn nightly_summary_preserves_skipped_docs_and_the_original_receipts() -> color_eyre::Result<()> {
+    let fixture = materialize_inputs(&load_manifest());
+    // The two manifest-backed checks must be distinguishable.
+    fs::write(
+        fixture.path().join("crates/perl-kwalitee/Cargo.toml"),
+        "[package]\nname = \"private\"\npublish = false\n",
+    )?;
+    let out = tempfile::tempdir()?;
+    let json = out.path().join("report.json");
+    let markdown = out.path().join("report.md");
+    let summary = out.path().join("docs-status.md");
+    fs::write(&summary, "stale pass")?;
+
+    let run = |path: &Path| {
+        Command::cargo_bin("xtask")
+            .expect("xtask binary")
+            .args([NIGHTLY_COMMAND, "report", "--profile", "nightly", "--repo-root"])
+            .arg(fixture.path())
+            .arg("--json")
+            .arg(&json)
+            .arg("--markdown")
+            .arg(&markdown)
+            .arg("--summary")
+            .arg(path)
+            .output()
+    };
+    let check_receipts = || -> color_eyre::Result<()> {
+        let receipt: KwaliteeReceipt = serde_json::from_slice(&fs::read(&json)?)?;
+        assert!(receipt.verdict.is_failure());
+        assert!(!receipt.mandatory_passed);
+        let full = fs::read_to_string(&markdown)?;
+        assert_eq!(full, receipt.to_markdown());
+        assert!(full.contains("| docs.status_current | unverified |"));
+        assert!(full.contains("| license.declared | fail |"));
+        Ok(())
+    };
+    let result = run(&summary)?;
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    check_receipts()?;
+    let view = fs::read_to_string(&summary)?;
+    assert!(view.contains("`docs.status_current` **unverified**"));
+    assert!(view.contains("`manifest.workspace_member_declared` **pass**"));
+    assert!(view.contains("`manifest.publish_policy_clean` **pass**"));
+    assert!(view.contains("`license.declared` **fail**"));
+    assert!(!view.contains("stale pass"));
+    assert!(!view.contains("must stay vacant"));
+
+    // Creating a missing parent can turn a previously absent path into a receipt alias.
+    for collision in [
+        json.clone(),
+        markdown.clone(),
+        out.path().join("new/../report.json"),
+        out.path().join("other/../report.md"),
+        out.path().to_owned(),
+    ] {
+        let result = run(&collision)?;
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--summary"));
+        check_receipts()?;
+    }
+    Ok(())
+}
+
 #[test]
 fn report_replays_non_strict_json_markdown_and_summary() {
     let manifest = load_manifest();

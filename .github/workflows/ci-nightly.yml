@@ -1201,7 +1201,9 @@ jobs:
         run: |
           cargo xtask perl-kwalitee report --profile nightly \
             --json target/receipts/kwalitee/perl-kwalitee.json \
+            --summary target/receipts/kwalitee/docs-status.md \
             --markdown target/receipts/kwalitee/perl-kwalitee.md
+          cat target/receipts/kwalitee/docs-status.md >> "$GITHUB_STEP_SUMMARY"
           cat target/receipts/kwalitee/perl-kwalitee.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Kwalitee receipt
