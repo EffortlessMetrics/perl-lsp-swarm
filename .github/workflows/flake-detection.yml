@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       test_filter:
-        description: 'Optional additional cargo test args (e.g., --test cli)'
+        description: 'Optional Cargo arguments for the --lib probes (e.g., --no-default-features)'
         required: false
         type: string
 
@@ -19,14 +19,13 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
-# Fail-closed contract (#15349): this job observes workspace *library* tests
-# only (--lib). Every harness, toolchain, stream, or extractor failure
-# produces a typed non-success verdict and fails the job; a broken detector
-# can never report "no flakes detected".
+# Probe each library target, but report only observed test outcomes (#18648).
+# Every harness, toolchain, stream, or extractor failure (#15349)
+# must fail the job. A broken detector cannot report a clean run.
 
 jobs:
   detect-flakes:
-    name: Detect Flaky Tests (workspace library tests)
+    name: Detect Flaky Tests (observed tests only)
     runs-on: ubuntu-24.04
     env:
       # The checkout pins stable via rust-toolchain.toml, which rustup
@@ -41,6 +40,9 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           persist-credentials: false
+
+      - name: Test flake observation contracts
+        run: python3 -B .ci/scripts/test_extract_failed_tests.py
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8  # nightly (master)
         with:
@@ -57,7 +59,7 @@ jobs:
         with:
           tool: just
 
-      - name: Run workspace library tests (capture results)
+      - name: Probe packages with library targets (capture results)
         id: initial_run
         env:
           TEST_FILTER_INPUT: ${{ github.event.inputs.test_filter }}
@@ -133,7 +135,7 @@ jobs:
 
           case "$verdict" in
             COMPLETE_PASS)
-              echo "All workspace library tests ran and passed."
+              echo "No failures among observed tests."
               ;;
             COMPLETE_WITH_FAILURES)
               python3 - <<'PY'
@@ -342,12 +344,12 @@ jobs:
             if (flakes.length === 0 && stable.length === 0) return;
 
             const body = [
-              '## 🔄 Flake Detection Report (workspace library tests)',
+              '## 🔄 Flake Detection Report (observed tests only)',
               '',
               `**Run:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`,
               '',
-              'Denominator: workspace library test targets (`--lib`) only. Integration, binary,',
-              'example, and doc tests are not observed by this job.',
+              'Only probes with pass or fail events count. Scheduled runs use `--lib` only.',
+              'Manual Cargo arguments can change which packages or targets run.',
               '',
               flakes.length > 0 ? `**Flaky tests** (failed initially, passed an exact replay): ${flakes.length}\n${flakes.map(t => '- `' + t + '`').join('\n')}` : '',
               stable.length > 0 ? `\n**Stable failures** (failed initial run + all exact replays): ${stable.length}\n${stable.map(t => '- `' + t + '`').join('\n')}` : '',
@@ -379,7 +381,7 @@ jobs:
             if (stable.length === 0) return;
 
             const body = [
-              '## Stable Test Failures Detected (workspace library tests)',
+              '## Stable Test Failures Detected (observed tests only)',
               '',
               `${stable.length} test(s) failed consistently (initial run + all exact replays):`,
               '',
@@ -413,3 +415,36 @@ jobs:
             stable-failures.txt
           if-no-files-found: ignore
           retention-days: 30
+
+      # Keep reporting downstream of replay and artifact collection.
+      - name: Summarize observed tests
+        if: ${{ !cancelled() && steps.initial_run.outcome == 'success' }}
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          receipt = json.loads(Path("flake-receipt.json").read_text(encoding="utf-8"))
+          counts = receipt["counts"]
+          blocks = receipt["blocks"]  # One initial probe per package.
+          excluded = [
+              block["package"] for block in blocks
+              if not (block["counts"]["passed"] or block["counts"]["failed"])
+          ]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              if Path("test-filter-args.txt").read_text(encoding="utf-8").strip():
+                  print("### Observed tests (custom Cargo arguments, initial run)\n", file=summary)
+                  print("Probe names identify requested packages. Extra arguments can change the targets.\n", file=summary)
+              else:
+                  print("### Observed library tests (`--lib`, initial run)\n", file=summary)
+              observed = len(blocks) - len(excluded)
+              print(f"Results cover {observed} of {len(blocks)} package probes.", file=summary)
+              print(
+                  f"{counts['passed']} passed, {counts['failed']} failed, {counts['ignored']} ignored across all probes.",
+                  file=summary,
+              )
+              if excluded:
+                  names = ", ".join(f"`{name}`" for name in excluded)
+                  print("\n#### Excluded from the result (no pass or fail events)\n", file=summary)
+                  print(names, file=summary)

@@ -18,9 +18,11 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -446,6 +448,72 @@ class ExtractFailedTestsTest(unittest.TestCase):
         self.assertEqual(json.loads(proc.stdout)["verdict"], "COMPLETE_PASS")
 
     # --- #18648: a zero-test package must not veto the packages that did run ---
+
+    def test_flake_summary_follows_observed_results_when_tests_disappear(self):
+        workflow = (
+            Path(__file__).parents[2] / ".github" / "workflows" / "flake-detection.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("name: Detect Flaky Tests (observed tests only)", workflow)
+        self.assertNotIn("All workspace library tests ran and passed.", workflow)
+        _, title, step = workflow.partition("- name: Summarize observed tests\n")
+        self.assertTrue(title)
+        step = step.split("\n      - ", 1)[0]
+        self.assertIn("shell: python", step)
+        self.assertIn("if: ${{ !cancelled() && steps.initial_run.outcome == 'success' }}", step)
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+
+        def summary(lines, args="\n"):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "summary.md"
+                (Path(tmp) / "test-filter-args.txt").write_text(args, encoding="utf-8")
+                receipt = Path(tmp) / "flake-receipt.json"
+                receipt.write_text(json.dumps(self.parse(lines)), encoding="utf-8")
+                subprocess.run(
+                    [sys.executable, "-c", script],
+                    cwd=tmp,
+                    env={**os.environ, "GITHUB_STEP_SUMMARY": str(path)},
+                    check=True,
+                )
+                return path.read_text(encoding="utf-8")
+
+        def block(pkg, *events):
+            lines = [envelope(pkg), suite_start(len(events))]
+            for index, event in enumerate(events):
+                name = f"case_{index}"
+                lines.extend([test_event("started", name), test_event(event, name)])
+            failed = events.count("failed")
+            outcome = "failed" if failed else "ok"
+            return lines + [
+                suite_end(outcome, events.count("ok"), failed, events.count("ignored")),
+                run_end(pkg, 101 if failed else 0),
+            ]
+
+        # A facade may gain tests and a previously tested package may lose them.
+        # Coverage continuity is separate. Name the gap and make no pass claim.
+        before = summary(block("old", "ok", "ok") + block("perllsp") + block("other"))
+        self.assertIn("Observed library tests (`--lib`, initial run)", before)
+        self.assertIn("1 of 3 package probes", before)
+        self.assertIn("`perllsp`", before)
+        self.assertIn("`other`", before)
+        after = summary(
+            block("perllsp", "ok", "ok", "ignored", "ignored")
+            + block("old")
+            + block("broken", "failed")
+            + block("ignored_only", "ignored")
+        )
+        self.assertIn("2 of 4 package probes", after)
+        self.assertIn("2 passed, 1 failed, 3 ignored", after)
+        _, heading, excluded = after.partition("Excluded from the result (no pass or fail events)")
+        self.assertTrue(heading)
+        self.assertIn("`old`", excluded)
+        self.assertIn("`ignored_only`", excluded)
+        self.assertNotIn("`perllsp`", excluded)
+        self.assertNotIn("`broken`", excluded)
+
+        # Manual selectors can add binary tests under the same package envelope.
+        custom = summary(block("perllsp", "ok"), "--bin\nperllsp\n")
+        self.assertIn("custom Cargo arguments", custom)
+        self.assertNotIn("library tests", custom)
 
     def test_empty_block_does_not_veto_healthy_blocks(self):
         """One package with no lib tests must not decide the sweep's verdict.
