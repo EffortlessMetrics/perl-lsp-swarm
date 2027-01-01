@@ -23,6 +23,38 @@ SPEC.loader.exec_module(router)
 
 
 class RouteCodecovPacksTests(unittest.TestCase):
+    def test_receipt_reports_only_what_the_coverage_route_schedules(self) -> None:
+        inline = "patch-coverage-xtask-semantic-inline"
+        cases = [
+            ("scripts/tests/test-cleanup-completed-worktrees.sh", "routing_skip", [], {
+                "patch-coverage-cleanup-completed-worktrees": "non-LCOV CI policy/routing surface",
+            }),
+            ("xtask/src/tasks/ci_route.rs", "routing_bug", [], {
+                "patch-coverage-ci-route": "LCOV measurement disabled for this pack",
+            }),
+            ("xtask/tests/semantic_inline_receipts_cli.rs", "routing_skip", [], {
+                inline: "LCOV coverage pack matched only non-source files",
+            }),
+            ("xtask/src/tasks/semantic_inline_receipts.rs", "routed", [inline], {}),
+        ]
+        for path, classification, selected, skipped in cases:
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as directory:
+                receipt = Path(directory) / "route.json"
+                summary = Path(directory) / "route.md"
+                argv = [str(SCRIPT_PATH), "--base", "origin/main", "--head", "HEAD",
+                        "--receipt", str(receipt), "--summary", str(summary)]
+                with patch.object(router, "changed_files", return_value=[path]), patch("sys.argv", argv):
+                    self.assertEqual(0, router.main())
+                route = json.loads(receipt.read_text())
+                self.assertEqual(classification, route["routing_classification"])
+                self.assertEqual(selected, route["coverage_pack_selector"])
+                self.assertEqual(selected, [pack["id"] for pack in route["coverage_proof_packs"]])
+                expected = {key: f"{reason}; no LCOV command (#19230)"
+                            for key, reason in skipped.items()}
+                self.assertEqual(expected, route["skipped_by_policy"])
+                for key, reason in expected.items():
+                    self.assertIn(f"`{key}`: {reason}", summary.read_text())
+
     def test_policy_only_lcov_sources_report_routing_bug_in_receipt_and_summary(self) -> None:
         for path in [
             "xtask/src/tasks/ci_route.rs",

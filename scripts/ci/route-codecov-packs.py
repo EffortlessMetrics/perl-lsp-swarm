@@ -19,9 +19,9 @@ except ModuleNotFoundError:  # pragma: no cover - CI uses Python 3.11+.
 
 
 FALLBACK_PACK_ID = "patch-coverage-rust-focused"
-NON_LCOV_SKIP_REASON = "non-LCOV CI policy/routing surface; covered by focused CI gates"
-LCOV_DISABLED_SKIP_REASON = "LCOV measurement disabled for this pack; covered by focused CI gates"
-NON_SOURCE_LCOV_SKIP_REASON = "LCOV coverage pack matched only non-source files; covered by focused CI gates"
+NON_LCOV_SKIP_REASON = "non-LCOV CI policy/routing surface; no LCOV command (#19230)"
+LCOV_DISABLED_SKIP_REASON = "LCOV measurement disabled for this pack; no LCOV command (#19230)"
+NON_SOURCE_LCOV_SKIP_REASON = "LCOV coverage pack matched only non-source files; no LCOV command (#19230)"
 TEST_SUPPORT_CRATE_PREFIXES = (
     "crates/perl-lsp-ux-tests/",
     "crates/perl-tdd-support/",

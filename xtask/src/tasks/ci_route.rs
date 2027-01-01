@@ -107,11 +107,11 @@ struct CoveragePack {
 
 const COVERAGE_PACKS_TOML: &str = include_str!("../../../.ci/coverage-packs.toml");
 const NON_LCOV_COVERAGE_SKIP_REASON: &str =
-    "non-LCOV CI policy/routing surface; covered by focused CI gates";
+    "non-LCOV CI policy/routing surface; no LCOV command (#19230)";
 const LCOV_DISABLED_COVERAGE_SKIP_REASON: &str =
-    "LCOV measurement disabled for this pack; covered by focused CI gates";
+    "LCOV measurement disabled for this pack; no LCOV command (#19230)";
 const NON_SOURCE_LCOV_COVERAGE_SKIP_REASON: &str =
-    "LCOV coverage pack matched only non-source files; covered by focused CI gates";
+    "LCOV coverage pack matched only non-source files; no LCOV command (#19230)";
 const RUST_FOCUSED_PACK_ID: &str = "patch-coverage-rust-focused";
 
 const PREFLIGHT_PACK: ProofPack = ProofPack {
