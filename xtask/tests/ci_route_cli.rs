@@ -2269,7 +2269,7 @@ fn ci_route_cli_skips_non_lcov_policy_packs_from_codecov_coverage_receipt() -> R
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-ci-route").and_then(Value::as_str),
-        Some("LCOV measurement disabled for this pack; covered by focused CI gates")
+        Some("LCOV measurement disabled for this pack; no LCOV command (#19230)")
     );
     assert_eq!(route.get("routing_classification").and_then(Value::as_str), Some("routing_bug"));
     let summary = fs::read_to_string(summary)?;
@@ -2335,7 +2335,7 @@ fn ci_route_cli_keeps_inline_quality_focused_but_out_of_codecov_lcov() -> Result
         route
             .pointer("/skipped_by_policy/patch-coverage-xtask-inline-quality")
             .and_then(Value::as_str),
-        Some("LCOV measurement disabled for this pack; covered by focused CI gates")
+        Some("LCOV measurement disabled for this pack; no LCOV command (#19230)")
     );
     assert_eq!(route.get("routing_classification").and_then(Value::as_str), Some("routing_bug"));
     let summary = fs::read_to_string(summary)?;
@@ -2393,7 +2393,7 @@ fn ci_route_cli_maps_codecov_router_script_to_route_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-ci-route").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_route_codecov_packs.py"));
@@ -2524,7 +2524,7 @@ fn ci_route_cli_maps_ci_classifier_script_to_policy_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-ci-policy").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_ci_classify.py"));
@@ -2578,7 +2578,7 @@ fn ci_route_cli_maps_ci_actuals_script_to_actuals_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-ci-actuals").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_emit_ci_actuals.py"));
@@ -2632,7 +2632,7 @@ fn ci_route_cli_maps_ripr_summary_script_to_summary_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-ripr-summary").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_ripr_summary.py"));
@@ -2689,7 +2689,7 @@ fn ci_route_cli_maps_learned_estimate_script_to_estimate_proof_pack() -> Result<
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-learned-estimate").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_learned_estimate.py"));
@@ -2750,7 +2750,7 @@ fn ci_route_cli_maps_risk_pack_validator_script_to_validator_proof_pack() -> Res
         route
             .pointer("/skipped_by_policy/patch-coverage-risk-packs-validator")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_validate_risk_packs.py"));
@@ -2814,7 +2814,7 @@ fn ci_route_cli_maps_gate_lane_mapping_script_to_mapping_proof_pack() -> Result<
         route
             .pointer("/skipped_by_policy/patch-coverage-gate-lane-mapping")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_validate_gate_lane_mapping.py"));
@@ -2877,7 +2877,7 @@ fn ci_route_cli_maps_trust_lanes_script_to_validator_proof_pack() -> Result<()> 
         route
             .pointer("/skipped_by_policy/patch-coverage-trust-lanes-validator")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_validate_trust_lanes.py"));
@@ -2937,7 +2937,7 @@ fn ci_route_cli_maps_receipts_junit_script_to_junit_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-receipts-junit").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_receipts_to_junit.py"));
@@ -3000,7 +3000,7 @@ fn ci_route_cli_maps_core_package_validator_script_to_validator_proof_pack() -> 
         route
             .pointer("/skipped_by_policy/patch-coverage-core-package-validator")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(
@@ -3067,7 +3067,7 @@ fn ci_route_cli_maps_aggregate_lane_history_script_to_history_proof_pack() -> Re
         route
             .pointer("/skipped_by_policy/patch-coverage-aggregate-lane-history")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_aggregate_lane_history.py"));
@@ -3125,7 +3125,7 @@ fn ci_route_cli_maps_pr_plan_script_to_plan_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-pr-plan").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python -m unittest scripts/ci/test_pr_plan.py"));
@@ -3183,7 +3183,7 @@ fn ci_route_cli_maps_clean_tmp_targets_script_to_cleanup_proof_pack() -> Result<
         route
             .pointer("/skipped_by_policy/patch-coverage-clean-tmp-targets")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-clean-tmp-targets.sh"));
@@ -3242,7 +3242,7 @@ fn ci_route_cli_maps_swarm_cleanup_scripts_to_cleanup_proof_pack() -> Result<()>
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-swarm-cleanup").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test_swarm_clean.sh"));
@@ -3299,7 +3299,7 @@ fn ci_route_cli_maps_pre_merge_check_script_to_pre_merge_proof_pack() -> Result<
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-pre-merge-check").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-pre-merge-check.sh"));
@@ -3354,7 +3354,7 @@ fn ci_route_cli_maps_pr_overlap_script_to_overlap_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-pr-overlap").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test_pr_overlap.py"));
@@ -3412,7 +3412,7 @@ fn ci_route_cli_maps_control_plane_lock_script_to_lock_proof_pack() -> Result<()
         route
             .pointer("/skipped_by_policy/patch-coverage-control-plane-lock")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/test-control-plane-lock.sh"));
@@ -3470,7 +3470,7 @@ fn ci_route_cli_maps_agent_preflight_script_to_preflight_proof_pack() -> Result<
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-agent-preflight").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/test-agent-preflight.sh"));
@@ -3531,7 +3531,7 @@ fn ci_route_cli_maps_ci_audit_workflows_shim_to_focused_proof_pack() -> Result<(
         route
             .pointer("/skipped_by_policy/patch-coverage-ci-audit-workflows-shim")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-ci-audit-workflows-shim.py"));
@@ -3592,7 +3592,7 @@ fn ci_route_cli_maps_doc_claims_shim_to_focused_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-doc-claims-shim").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-check-doc-claims-shim.py"));
@@ -3655,7 +3655,7 @@ fn ci_route_cli_maps_features_invariants_shim_to_focused_proof_pack() -> Result<
         route
             .pointer("/skipped_by_policy/patch-coverage-features-invariants-shim")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-check-features-invariants-shim.py"));
@@ -3716,7 +3716,7 @@ fn ci_route_cli_maps_debt_report_shim_to_focused_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-debt-report-shim").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-debt-report-shim.py"));
@@ -3777,7 +3777,7 @@ fn ci_route_cli_maps_debt_pr_summary_shim_to_focused_proof_pack() -> Result<()> 
         route
             .pointer("/skipped_by_policy/patch-coverage-debt-pr-summary-shim")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-debt-pr-summary-shim.py"));
@@ -3839,7 +3839,7 @@ fn ci_route_cli_maps_update_current_status_shim_to_focused_proof_pack() -> Resul
         route
             .pointer("/skipped_by_policy/patch-coverage-update-current-status-shim")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-update-current-status-shim.py"));
@@ -3900,7 +3900,7 @@ fn ci_route_cli_maps_update_parser_matrix_shim_to_focused_proof_pack() -> Result
         route
             .pointer("/skipped_by_policy/patch-coverage-update-parser-matrix-shim")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-update-parser-matrix-shim.py"));
@@ -3960,7 +3960,7 @@ fn ci_route_cli_maps_preflight_wrapper_to_preflight_proof_pack() -> Result<()> {
         route
             .pointer("/skipped_by_policy/patch-coverage-preflight-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-preflight-wrapper.sh"));
@@ -4021,7 +4021,7 @@ fn ci_route_cli_maps_install_githooks_wrapper_to_githooks_proof_pack() -> Result
         route
             .pointer("/skipped_by_policy/patch-coverage-install-githooks-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-install-githooks-wrapper.sh"));
@@ -4081,7 +4081,7 @@ fn ci_route_cli_maps_e2e_gate_wrapper_to_e2e_proof_pack() -> Result<()> {
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-e2e-gate-wrapper").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-e2e-gate-wrapper.sh"));
@@ -4142,7 +4142,7 @@ fn ci_route_cli_maps_execute_gate_wrapper_to_execute_gate_proof_pack() -> Result
         route
             .pointer("/skipped_by_policy/patch-coverage-execute-gate-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-execute-gate-wrapper.sh"));
@@ -4203,7 +4203,7 @@ fn ci_route_cli_maps_run_gates_wrapper_to_run_gates_proof_pack() -> Result<()> {
         route
             .pointer("/skipped_by_policy/patch-coverage-run-gates-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-run-gates-wrapper.sh"));
@@ -4264,7 +4264,7 @@ fn ci_route_cli_maps_gate_local_wrapper_to_gate_local_proof_pack() -> Result<()>
         route
             .pointer("/skipped_by_policy/patch-coverage-gate-local-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-gate-local-wrapper.sh"));
@@ -4325,7 +4325,7 @@ fn ci_route_cli_maps_list_gates_wrapper_to_list_gates_proof_pack() -> Result<()>
         route
             .pointer("/skipped_by_policy/patch-coverage-list-gates-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("python scripts/tests/test-list-gates-wrapper.py"));
@@ -4389,7 +4389,7 @@ fn ci_route_cli_maps_forbid_fatal_wrapper_to_forbid_fatal_proof_pack() -> Result
         route
             .pointer("/skipped_by_policy/patch-coverage-forbid-fatal-constructs-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-forbid-fatal-constructs-wrapper.sh"));
@@ -4449,7 +4449,7 @@ fn ci_route_cli_maps_dead_code_wrapper_to_dead_code_proof_pack() -> Result<()> {
         route
             .pointer("/skipped_by_policy/patch-coverage-dead-code-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-dead-code-wrapper.sh"));
@@ -4510,7 +4510,7 @@ fn ci_route_cli_maps_check_toolchain_wrapper_to_toolchain_proof_pack() -> Result
         route
             .pointer("/skipped_by_policy/patch-coverage-check-toolchain-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-check-rust-toolchain-wrapper.sh"));
@@ -4573,7 +4573,7 @@ fn ci_route_cli_maps_devex_doctor_wrapper_to_doctor_proof_pack() -> Result<()> {
         route
             .pointer("/skipped_by_policy/patch-coverage-devex-doctor-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-devex-doctor-wrapper.sh"));
@@ -4636,7 +4636,7 @@ fn ci_route_cli_maps_devex_targeted_wrapper_to_targeted_proof_pack() -> Result<(
         route
             .pointer("/skipped_by_policy/patch-coverage-devex-targeted-checks-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-devex-targeted-checks-wrapper.sh"));
@@ -4697,7 +4697,7 @@ fn ci_route_cli_maps_lsp_cancellation_wrapper_to_cancellation_proof_pack() -> Re
         route
             .pointer("/skipped_by_policy/patch-coverage-lsp-cancellation-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-lsp-cancellation-wrapper.sh"));
@@ -4760,7 +4760,7 @@ fn ci_route_cli_maps_test_capped_wrapper_to_test_capped_proof_pack() -> Result<(
         route
             .pointer("/skipped_by_policy/patch-coverage-test-capped-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-test-capped-wrapper.sh"));
@@ -4822,7 +4822,7 @@ fn ci_route_cli_maps_test_e2e_capped_wrapper_to_test_e2e_capped_proof_pack() -> 
         route
             .pointer("/skipped_by_policy/patch-coverage-test-e2e-capped-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-test-e2e-capped-wrapper.sh"));
@@ -4885,7 +4885,7 @@ fn ci_route_cli_maps_ci_cost_monitor_wrapper_to_ci_cost_monitor_proof_pack() -> 
         route
             .pointer("/skipped_by_policy/patch-coverage-ci-cost-monitor-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-ci-cost-monitor-wrapper.sh"));
@@ -4949,7 +4949,7 @@ fn ci_route_cli_maps_build_timing_wrapper_to_build_timing_proof_pack() -> Result
         route
             .pointer("/skipped_by_policy/patch-coverage-build-timing-receipt-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-build-timing-receipt-wrapper.sh"));
@@ -5012,7 +5012,7 @@ fn ci_route_cli_maps_compare_build_timing_wrapper_to_compare_build_timing_proof_
         route
             .pointer("/skipped_by_policy/patch-coverage-compare-build-timing-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-compare-build-timing-wrapper.sh"));
@@ -5071,7 +5071,7 @@ fn ci_route_cli_maps_coverage_baseline_script_to_baseline_proof_pack() -> Result
     );
     assert_eq!(
         route.pointer("/skipped_by_policy/patch-coverage-baseline-script").and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-check-coverage-baseline.sh"));
@@ -5133,7 +5133,7 @@ fn ci_route_cli_maps_update_coverage_baseline_script_to_baseline_proof_pack() ->
         route
             .pointer("/skipped_by_policy/patch-coverage-update-baseline-script")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-update-coverage-baseline.sh"));
@@ -5195,7 +5195,7 @@ fn ci_route_cli_maps_generate_receipt_script_to_receipt_proof_pack() -> Result<(
         route
             .pointer("/skipped_by_policy/patch-coverage-generate-receipt-script")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-generate-receipt.sh"));
@@ -5258,7 +5258,7 @@ fn ci_route_cli_maps_quick_receipts_wrapper_to_receipt_proof_pack() -> Result<()
         route
             .pointer("/skipped_by_policy/patch-coverage-quick-receipts-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-quick-receipts-wrapper.sh"));
@@ -5321,7 +5321,7 @@ fn ci_route_cli_maps_publish_receipts_wrapper_to_receipt_proof_pack() -> Result<
         route
             .pointer("/skipped_by_policy/patch-coverage-publish-receipts-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-publish-receipts-wrapper.sh"));
@@ -5384,7 +5384,7 @@ fn ci_route_cli_maps_generate_badges_wrapper_to_badges_proof_pack() -> Result<()
         route
             .pointer("/skipped_by_policy/patch-coverage-generate-badges-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-generate-badges-wrapper.sh"));
@@ -5447,7 +5447,7 @@ fn ci_route_cli_maps_ignored_test_count_wrapper_to_count_proof_pack() -> Result<
         route
             .pointer("/skipped_by_policy/patch-coverage-ignored-test-count-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-ignored-test-count-wrapper.sh"));
@@ -5508,7 +5508,7 @@ fn ci_route_cli_maps_swarm_summary_wrapper_to_summary_proof_pack() -> Result<()>
         route
             .pointer("/skipped_by_policy/patch-coverage-swarm-summary-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-swarm-summary-wrapper.sh"));
@@ -5573,7 +5573,7 @@ fn ci_route_cli_maps_workspace_exclusions_wrapper_to_validation_proof_pack() -> 
         route
             .pointer("/skipped_by_policy/patch-coverage-workspace-exclusions-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-validate-workspace-exclusions-wrapper.sh"));
@@ -5634,7 +5634,7 @@ fn ci_route_cli_maps_worktree_cleanup_wrapper_to_cleanup_proof_pack() -> Result<
         route
             .pointer("/skipped_by_policy/patch-coverage-worktree-cleanup-wrapper")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-cleanup-worktrees-wrapper.sh"));
@@ -5698,7 +5698,7 @@ fn ci_route_cli_maps_cleanup_completed_worktrees_to_cleanup_proof_pack() -> Resu
         route
             .pointer("/skipped_by_policy/patch-coverage-cleanup-completed-worktrees")
             .and_then(Value::as_str),
-        Some("non-LCOV CI policy/routing surface; covered by focused CI gates")
+        Some("non-LCOV CI policy/routing surface; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains("bash scripts/tests/test-cleanup-completed-worktrees.sh"));
@@ -5807,7 +5807,7 @@ fn ci_route_cli_reports_lcov_pack_that_only_matched_test_files() -> Result<()> {
         route
             .pointer("/skipped_by_policy/patch-coverage-xtask-semantic-inline")
             .and_then(Value::as_str),
-        Some("LCOV coverage pack matched only non-source files; covered by focused CI gates")
+        Some("LCOV coverage pack matched only non-source files; no LCOV command (#19230)")
     );
     let summary = fs::read_to_string(summary)?;
     assert!(summary.contains(
