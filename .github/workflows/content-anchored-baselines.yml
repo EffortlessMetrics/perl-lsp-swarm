@@ -10,9 +10,8 @@ name: Content-Anchored Baselines
 # close the other half of the gap: the gates that carry these checks on a pull
 # request are scope-aware, so a change that adds a reference in a file outside
 # the selected crates — a doc, a workflow, a policy file — is never measured
-# before it lands. This lane measures them on every push to the default branch,
-# unconditionally and with no path filter, so a reference that reached main
-# unclassified is reported against main rather than against the next author.
+# before it lands. This manual lane re-measures both baselines on the selected
+# ref without a path filter.
 #
 # It is deliberately not a required check. Its job is to date the drift, not to
 # hold a merge.
@@ -23,12 +22,7 @@ on:
 permissions:
   contents: read
 
-# Serialized per ref, but never cancelled. A push-to-main lane that cancels
-# its predecessor produces no measurement for the superseded commit, which
-# is the gap this lane exists to close: drift would then be dated to whichever
-# commit happened to be last in a burst rather than to the one that introduced
-# it. `workflow-policy-lint` enforces this for truth runs
-# (`BLANKET_CANCEL_IN_PROGRESS`).
+# Serialize measurements per ref without cancelling a run already in progress.
 concurrency:
   group: content-anchored-baselines-${{ github.ref }}
   cancel-in-progress: false
@@ -62,9 +56,12 @@ jobs:
       # Exhaustive over the tree by design, so no path filter can decide it is
       # irrelevant. A reference added anywhere is either classified or reported.
       - name: Kwalitee namespace ledger reconciles against main
+        id: ledger
         run: cargo run -q -p xtask --locked -- kwalitee-inventory --check
 
       # Resolves all thirteen audited surfaces by anchor and reconciles the
       # public-item, consumer and re-export inventories against current source.
       - name: ast-v2 lifecycle audit reconciles against main
+        # Collect both verdicts unless setup failed or the run was cancelled.
+        if: ${{ !cancelled() && (steps.ledger.outcome == 'success' || steps.ledger.outcome == 'failure') }}
         run: cargo test -p xtask --lib --locked ast_v2_lifecycle_audit
